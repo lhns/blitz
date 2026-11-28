@@ -96,6 +96,11 @@ textarea {
     font-family: monospace;
 }
 
+/* Chromium's placeholder color */
+::placeholder {
+    color: #757575;
+}
+
 /* https://html.spec.whatwg.org/multipage/rendering.html#form-controls */
 input,
 button,
