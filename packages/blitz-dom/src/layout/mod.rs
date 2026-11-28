@@ -405,15 +405,23 @@ impl LayoutPassState<'_> {
                             );
                         }
                         None | Some("text" | "password" | "email" | "tel" | "url" | "search") => {
+                            // As wide as `size` characters (default 20), as in browsers; a
+                            // character is taken as 0.6em, as for a textarea's `cols`.
+                            let chars = element_data
+                                .attr(local_name!("size"))
+                                .and_then(|val| val.parse::<f32>().ok())
+                                .filter(|size| *size > 0.0)
+                                .unwrap_or(20.0);
+                            let width = chars * font_size.unwrap_or(16.0) * 0.6;
                             return compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
                                 resolve_calc_value,
                                 |_known_size, _available_space| taffy::Size {
                                     width: match inputs.available_space.width {
-                                        AvailableSpace::Definite(limit) => limit.min(300.0),
+                                        AvailableSpace::Definite(limit) => limit.min(width),
                                         AvailableSpace::MinContent => 0.0,
-                                        AvailableSpace::MaxContent => 300.0,
+                                        AvailableSpace::MaxContent => width,
                                     },
                                     height: resolved_line_height.unwrap_or(16.0),
                                 },
