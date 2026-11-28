@@ -97,7 +97,8 @@ textarea {
 }
 
 /* Chromium's placeholder color */
-::placeholder {
+input::placeholder,
+textarea::placeholder {
     color: #757575;
 }
 
