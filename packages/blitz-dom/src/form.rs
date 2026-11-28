@@ -114,13 +114,15 @@ impl BaseDocument {
         let mut post_resource = Body::Empty;
 
         match (scheme, method) {
-            ("http" | "https" | "data", FormMethod::Get) => {
+            ("http" | "https" | "data" | "file", FormMethod::Get) => {
                 let pairs = convert_to_list_of_name_value_pairs(entry);
                 let mut query = String::new();
                 url::form_urlencoded::Serializer::new(&mut query).extend_pairs(pairs);
                 parsed_action.set_query(Some(&query));
             }
             ("http" | "https", FormMethod::Post) => post_resource = Body::Form(entry),
+            // "Get action URL": navigate to the action without a body (HTML form submission table)
+            ("file", FormMethod::Post) => {}
             ("mailto", FormMethod::Get) => {
                 let pairs = convert_to_list_of_name_value_pairs(entry);
                 parsed_action.query_pairs_mut().extend_pairs(pairs);
