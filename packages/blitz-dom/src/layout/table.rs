@@ -18,12 +18,14 @@ use style::values::generics::Optional;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::{
     Atom, computed_values::border_collapse::T as BorderCollapse,
+    computed_values::caption_side::T as CaptionSide,
     computed_values::table_layout::T as TableLayout, values::computed::BorderStyle,
 };
 use style_traits::values::specified::AllowedNumericType;
 use taffy::{
-    CalcHandle, DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction,
-    style_helpers,
+    AvailableSpace, CalcHandle, CoreStyle as _, DetailedGridInfo, LayoutInput, LayoutOutput,
+    LayoutPartialTree as _, ResolveOrZero, RunMode, SizingMode, TrackSizingFunction,
+    compute_grid_layout, style_helpers,
 };
 
 use crate::BaseDocument;
@@ -45,6 +47,11 @@ pub struct TableContext {
     /// Absolutely positioned descendants of the table's row groups and rows (and of the
     /// table itself). They take no part in the table grid.
     pub oof_children: Vec<(NodeId, taffy::Position)>,
+    /// The table's `display: table-caption` children. They take no part in the table grid.
+    pub captions: Vec<TableCaption>,
+    /// The heights (margin boxes) of the top and bottom captions from the last layout, by which
+    /// the table box is inset within the space laid out for it (see [`inset_table_box`]).
+    pub caption_heights: AtomicRefCell<[f32; 2]>,
     pub rows: Vec<TableRow>,
     pub columns: Vec<TableColumn>,
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
@@ -113,6 +120,15 @@ impl ColumnCursor {
         self.col = end;
         self.num_columns = self.num_columns.max(end);
     }
+}
+
+/// A caption, laid out above (or with `caption-side: bottom`, below) the table box, in the
+/// table wrapper box (https://drafts.csswg.org/css-tables-3/#table-wrapper-box). Blitz has no
+/// wrapper box: the table's node lays out the wrapper and then insets its own box.
+#[derive(Debug, Clone)]
+pub struct TableCaption {
+    pub node_id: NodeId,
+    pub is_bottom: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +225,7 @@ pub(crate) fn build_table_context(
 ) -> (TableContext, Vec<NodeId>) {
     let mut cells: Vec<TableCell> = Vec::new();
     let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
+    let mut captions: Vec<TableCaption> = Vec::new();
     let mut rows: Vec<TableRow> = Vec::new();
     let mut row = 0u16;
     let mut cursor = ColumnCursor::default();
@@ -287,6 +304,7 @@ pub(crate) fn build_table_context(
                 &mut cursor,
                 &mut cells,
                 &mut oof_children,
+                &mut captions,
                 &mut rows,
                 &mut column_sizes,
                 &mut first_cell_border,
@@ -418,6 +436,7 @@ pub(crate) fn build_table_context(
         .iter()
         .map(|cell| cell.node_id)
         .chain(oof_children.iter().map(|(node_id, _)| *node_id))
+        .chain(captions.iter().map(|caption| caption.node_id))
         .collect();
     let root_node = &mut doc.nodes[table_root_node_id];
     root_node.children = children;
@@ -427,6 +446,8 @@ pub(crate) fn build_table_context(
             style,
             cells,
             oof_children,
+            captions,
+            caption_heights: AtomicRefCell::new([0.0; 2]),
             rows,
             columns,
             computed_grid_info: AtomicRefCell::new(None),
@@ -525,6 +546,7 @@ fn collect_table_cells(
     cursor: &mut ColumnCursor,
     cells: &mut Vec<TableCell>,
     oof_children: &mut Vec<(NodeId, taffy::Position)>,
+    captions: &mut Vec<TableCaption>,
     rows: &mut Vec<TableRow>,
     columns: &mut Vec<TrackSizingFunction>,
     first_cell_border: &mut Option<ServoArc<Border>>,
@@ -555,6 +577,18 @@ fn collect_table_cells(
         return;
     }
 
+    // Captions are laid out like blocks, so their boxes are constructed (no damage removed)
+    if display.outside() == DisplayOutside::TableCaption {
+        let is_bottom = node
+            .primary_styles()
+            .unwrap()
+            .get_inherited_table()
+            .caption_side
+            == CaptionSide::Bottom;
+        captions.push(TableCaption { node_id, is_bottom });
+        return;
+    }
+
     match display.inside() {
         DisplayInside::TableRowGroup
         | DisplayInside::TableHeaderGroup
@@ -575,6 +609,7 @@ fn collect_table_cells(
                     cursor,
                     cells,
                     oof_children,
+                    captions,
                     rows,
                     columns,
                     first_cell_border,
@@ -616,6 +651,7 @@ fn collect_table_cells(
                     cursor,
                     cells,
                     oof_children,
+                    captions,
                     rows,
                     columns,
                     first_cell_border,
@@ -745,7 +781,7 @@ fn collect_table_cells(
         | DisplayInside::Grid
         | DisplayInside::GridLanes => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            // Probably a table caption: ignore
+            // A non-table box inside a table, which Blitz does not wrap in an anonymous cell: ignore
             // println!(
             //     "Warning: ignoring non-table typed descendent of table ({:?})",
             //     display.inside()
@@ -853,4 +889,186 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
     ) {
         *self.ctx.computed_grid_info.borrow_mut() = Some(detailed_grid_info);
     }
+}
+
+/// Lay out a table with captions as its table wrapper box: the table grid plus the captions
+/// above and below it, each as wide as the table. The output covers the wrapper, so the parent
+/// places that; [`inset_table_box`] then shrinks the table's own box (background, borders) to the
+/// grid. Captions are positioned relative to that inset box, the top ones at negative `y`.
+pub(crate) fn compute_table_with_captions(
+    state: &mut LayoutPassState,
+    node_id: taffy::NodeId,
+    inputs: LayoutInput,
+    ctx: &Arc<TableContext>,
+) -> LayoutOutput {
+    let grid = |state: &mut LayoutPassState, inputs: LayoutInput| {
+        let mut wrapper = TableTreeWrapper {
+            doc: state,
+            ctx: Arc::clone(ctx),
+        };
+        compute_grid_layout(&mut wrapper, node_id, inputs)
+    };
+
+    // The wrapper is as wide as the table, which widens to its widest caption's min-content width
+    let width = match inputs.known_dimensions.width {
+        Some(width) => width,
+        None => {
+            let table_width = grid(
+                state,
+                LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    known_dimensions: taffy::Size::NONE,
+                    ..inputs
+                },
+            )
+            .size
+            .width;
+            ctx.captions.iter().fold(table_width, |width, caption| {
+                let caption_id = crate::taffy_node_id(caption.node_id);
+                let margin = state
+                    .child_layout_style(&state.nodes[caption.node_id])
+                    .margin()
+                    .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                let min_content = state
+                    .compute_child_layout(
+                        caption_id,
+                        LayoutInput {
+                            run_mode: RunMode::ComputeSize,
+                            sizing_mode: SizingMode::InherentSize,
+                            axis: taffy::RequestedAxis::Horizontal,
+                            known_dimensions: taffy::Size::NONE,
+                            known_dimensions_are_definite: taffy::Size {
+                                width: true,
+                                height: true,
+                            },
+                            parent_size: inputs.parent_size,
+                            available_space: taffy::Size {
+                                width: AvailableSpace::MinContent,
+                                height: AvailableSpace::MaxContent,
+                            },
+                            vertical_margins_are_collapsible: taffy::Line::FALSE,
+                        },
+                    )
+                    .size
+                    .width;
+                width.max(min_content + margin.left + margin.right)
+            })
+        }
+    };
+
+    let perform = inputs.run_mode == RunMode::PerformLayout;
+    let mut heights = [0.0f32; 2];
+    let mut placed = Vec::with_capacity(ctx.captions.len());
+    for caption in &ctx.captions {
+        let caption_id = crate::taffy_node_id(caption.node_id);
+        let (margin, padding, border) = {
+            let style = state.child_layout_style(&state.nodes[caption.node_id]);
+            (
+                style
+                    .margin()
+                    .resolve_or_zero(Some(width), resolve_calc_value),
+                style
+                    .padding()
+                    .resolve_or_zero(Some(width), resolve_calc_value),
+                style
+                    .border()
+                    .resolve_or_zero(Some(width), resolve_calc_value),
+            )
+        };
+        let caption_width = (width - margin.left - margin.right).max(0.0);
+        let output = state.compute_child_layout(
+            caption_id,
+            LayoutInput {
+                run_mode: if perform {
+                    RunMode::PerformLayout
+                } else {
+                    RunMode::ComputeSize
+                },
+                sizing_mode: SizingMode::InherentSize,
+                axis: taffy::RequestedAxis::Both,
+                known_dimensions: taffy::Size {
+                    width: Some(caption_width),
+                    height: None,
+                },
+                known_dimensions_are_definite: taffy::Size {
+                    width: true,
+                    height: true,
+                },
+                parent_size: taffy::Size {
+                    width: Some(width),
+                    height: None,
+                },
+                available_space: taffy::Size {
+                    width: AvailableSpace::Definite(caption_width),
+                    height: AvailableSpace::MaxContent,
+                },
+                vertical_margins_are_collapsible: taffy::Line::FALSE,
+            },
+        );
+        let side = caption.is_bottom as usize;
+        let offset = heights[side];
+        heights[side] += margin.top + output.size.height + margin.bottom;
+        placed.push((caption_id, side, offset, margin, padding, border, output));
+    }
+    let [top, bottom] = heights;
+
+    let mut output = grid(
+        state,
+        LayoutInput {
+            known_dimensions: taffy::Size {
+                width: Some(width),
+                height: inputs
+                    .known_dimensions
+                    .height
+                    .map(|height| (height - top - bottom).max(0.0)),
+            },
+            ..inputs
+        },
+    );
+    let grid_height = output.size.height;
+
+    if perform {
+        let first_order = (ctx.cells.len() + ctx.oof_children.len()) as u32;
+        for (i, (caption_id, side, offset, margin, padding, border, caption_output)) in
+            placed.into_iter().enumerate()
+        {
+            let start = if side == 0 { -top } else { grid_height };
+            let mut layout = taffy::Layout::with_order(first_order + i as u32);
+            layout.location = taffy::Point {
+                x: margin.left,
+                y: start + offset + margin.top,
+            };
+            layout.size = caption_output.size;
+            layout.scrollable_overflow_rect = caption_output.scrollable_overflow_rect;
+            layout.padding = padding;
+            layout.border = border;
+            layout.margin = margin;
+            state.set_unrounded_layout(caption_id, &layout);
+        }
+        *ctx.caption_heights.borrow_mut() = heights;
+    }
+
+    output.size.height = grid_height + top + bottom;
+    output.baselines.first = output.baselines.first.map(|baseline| baseline + top);
+    output.baselines.last = output.baselines.last.map(|baseline| baseline + top);
+    output
+}
+
+/// Shrink the layout of a table with captions, as its parent placed it (its wrapper box), to
+/// the table box: below the top captions and above the bottom ones.
+pub(crate) fn inset_table_box(node: &crate::Node, layout: &mut taffy::Layout) {
+    if !node.flags.is_table_root() {
+        return;
+    }
+    let Some(crate::node::SpecialElementData::TableRoot(ctx)) =
+        node.element_data().map(|element| &element.special_data)
+    else {
+        return;
+    };
+    if ctx.captions.is_empty() {
+        return;
+    }
+    let [top, bottom] = *ctx.caption_heights.borrow();
+    layout.location.y += top;
+    layout.size.height = (layout.size.height - top - bottom).max(0.0);
 }

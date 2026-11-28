@@ -580,15 +580,18 @@ impl LayoutPassState<'_> {
                     };
                     let context = Arc::clone(context);
 
-                    let mut table_wrapper = TableTreeWrapper {
-                        doc: self,
-                        ctx: context,
+                    let mut output = if context.captions.is_empty() {
+                        let mut table_wrapper = TableTreeWrapper {
+                            doc: self,
+                            ctx: Arc::clone(&context),
+                        };
+                        compute_grid_layout(&mut table_wrapper, node_id, inputs)
+                    } else {
+                        table::compute_table_with_captions(self, node_id, inputs, &context)
                     };
-                    let mut output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
 
                     // Absolutely positioned children take no part in the table grid. Their
                     // static position is the top-left of the table's content box.
-                    let context = table_wrapper.ctx;
                     if inputs.run_mode == RunMode::PerformLayout && !context.oof_children.is_empty()
                     {
                         let style = &context.style;
@@ -715,7 +718,10 @@ impl LayoutPartialTree for LayoutPassState<'_> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        *self.node_from_id_mut(node_id).unrounded_layout_mut() = *layout;
+        let node = self.node_from_id_mut(node_id);
+        let mut layout = *layout;
+        table::inset_table_box(node, &mut layout);
+        *node.unrounded_layout_mut() = layout;
     }
 
     fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
