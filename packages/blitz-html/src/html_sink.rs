@@ -71,6 +71,11 @@ pub struct ParseProgress {
     pub text_bytes: usize,
     /// Text appended inside `<style>` (inline CSS), in bytes.
     pub style_bytes: usize,
+    /// `{` in that text: about one per CSS rule, the unit stylesheet memory scales with.
+    pub style_rules: usize,
+    /// `<link rel=stylesheet>` elements: their sheets load later, so a caller budgeting
+    /// memory can reserve room for them.
+    pub stylesheet_links: usize,
 }
 
 /// Input fed to the parser between two stop checks. Each chunk ends just before a `<`, so a
@@ -103,14 +108,19 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
         self.progress.set(p);
     }
 
-    fn count_text(&self, parent: NodeId, len: usize) {
+    fn count_text(&self, parent: NodeId, text: &str) {
+        let len = text.len();
+        let rules = text.bytes().filter(|&b| b == b'{').count();
         let kind = self
             .document_mutator
             .borrow()
             .element_name(parent)
             .map(|n| n.local.clone());
         self.count(|p| match kind.as_ref().map(|l| l.as_ref()) {
-            Some("style") => p.style_bytes += len,
+            Some("style") => {
+                p.style_bytes += len;
+                p.style_rules += rules;
+            }
             Some("script") => {}
             _ => p.text_bytes += len,
         });
@@ -284,8 +294,18 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
         attrs: Vec<html5ever::Attribute>,
         _flags: ElementFlags,
     ) -> Self::Handle {
-        let attrs = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
-        self.count(|p| p.nodes += 1);
+        let attrs: Vec<Attribute> = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
+        let sheet = &*name.local == "link"
+            && attrs.iter().any(|a| {
+                &*a.name.local == "rel"
+                    && a.value
+                        .split_ascii_whitespace()
+                        .any(|v| v.eq_ignore_ascii_case("stylesheet"))
+            });
+        self.count(|p| {
+            p.nodes += 1;
+            p.stylesheet_links += usize::from(sheet);
+        });
         self.mutr().create_element(name, attrs)
     }
 
@@ -304,7 +324,7 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
             // If content to append is text, first attempt to append it to the last child of parent.
             // Else create a new text node and append it to the parent
             NodeOrText::AppendText(text) => {
-                self.count_text(*parent_id, text.len());
+                self.count_text(*parent_id, &text);
                 let last_child_id = self.mutr().last_child_id(*parent_id);
                 let has_appended = if let Some(id) = last_child_id {
                     self.mutr().append_text_to_node(id, &text).is_ok()
@@ -330,7 +350,7 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
             NodeOrText::AppendText(text) => {
                 let parent = self.document_mutator.borrow().parent_id(*sibling_id);
                 if let Some(parent) = parent {
-                    self.count_text(parent, text.len());
+                    self.count_text(parent, &text);
                 }
                 let previous_sibling_id = self.mutr().previous_sibling_id(*sibling_id);
                 let has_appended = if let Some(id) = previous_sibling_id {
@@ -457,6 +477,12 @@ mod until_tests {
             assert!(p.input_bytes > 0 && p.nodes > 0);
             p.nodes > 1000
         });
+        let mut last = Default::default();
+        HtmlDocument::from_html_until(&html, DocumentConfig::default(), |p| {
+            last = *p;
+            false
+        });
+        assert_eq!((last.style_rules, last.stylesheet_links), (1, 0));
         assert!(stopped);
         let nodes = doc.tree().len();
         assert!(
