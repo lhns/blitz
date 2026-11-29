@@ -97,6 +97,9 @@ pub(crate) struct DrawTextContext {
 pub(crate) struct TextPaintOptions {
     pub scale: f64,
     pub brush_override: Option<Color>,
+    /// Paint every run as if its brush were this node: a layout shared between nodes (an
+    /// outside list marker) takes its colour, shadows and decorations from the node painted.
+    pub brush_node: Option<NodeId>,
 }
 
 pub(crate) fn stroke_text<'a>(
@@ -111,6 +114,7 @@ pub(crate) fn stroke_text<'a>(
     let TextPaintOptions {
         scale,
         brush_override,
+        brush_node,
     } = options;
     let DrawTextContext {
         stack,
@@ -161,7 +165,8 @@ pub(crate) fn stroke_text<'a>(
             // (inline root -> run node), keep the shared prefix already on the stack,
             // pop the rest, and resolve styles only for the newly-descended nodes.
             path_scratch.clear();
-            let mut walk_id = Some(style.brush.id);
+            let run_node_id = brush_node.unwrap_or(style.brush.id);
+            let mut walk_id = Some(run_node_id);
             while let Some(node_id) = walk_id {
                 path_scratch.push(node_id);
                 if node_id == inline_root_id {
@@ -213,7 +218,6 @@ pub(crate) fn stroke_text<'a>(
                 font_size,
                 css_font_size,
             };
-            let run_node_id = style.brush.id;
             let run_x0 = glyph_run.offset() as f64;
             let run_x1 = run_x0 + glyph_run.advance() as f64;
 

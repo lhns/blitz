@@ -424,6 +424,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     TextPaintOptions {
                         scale: self.scale,
                         brush_override: Some(Color::BLACK),
+                        brush_node: None,
                     },
                     node.id,
                     &mut self.draw_text_context.borrow_mut(),
@@ -1072,6 +1073,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    brush_node: None,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1158,6 +1160,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override,
+                    brush_node: None,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1217,6 +1220,8 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    // The marker layout may be shared with other items: paint it as this one
+                    brush_node: Some(self.node.id),
                 },
                 self.node.id,
                 &mut draw_text_context,
