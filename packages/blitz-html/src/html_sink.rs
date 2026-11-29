@@ -73,7 +73,7 @@ pub struct ParseProgress {
     pub style_bytes: usize,
     /// `{` in that text: about one per CSS rule, the unit stylesheet memory scales with.
     pub style_rules: usize,
-    /// Text beyond the first [`LONG_TEXT_BYTES`] of a single text node, in bytes. One huge
+    /// Layout text beyond the first [`LONG_TEXT_BYTES`] of a single text node, in bytes. One huge
     /// block of text (a long `<pre>`) costs far more per byte to lay out and paint than
     /// the same text in many blocks, so a caller budgeting memory can charge it extra.
     pub long_text_bytes: usize,
@@ -129,7 +129,8 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
         self.count(|p| p.long_text_bytes += long);
     }
 
-    fn count_text(&self, parent: NodeId, text: &str) {
+    /// Count text appended to `parent`; returns whether it is layout text (not CSS or script).
+    fn count_text(&self, parent: NodeId, text: &str) -> bool {
         let len = text.len();
         let rules = text.bytes().filter(|&b| b == b'{').count();
         let kind = self
@@ -137,7 +138,8 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             .borrow()
             .element_name(parent)
             .map(|n| n.local.clone());
-        self.count(|p| match kind.as_ref().map(|l| l.as_ref()) {
+        let kind = kind.as_ref().map(|l| l.as_ref());
+        self.count(|p| match kind {
             Some("style") => {
                 p.style_bytes += len;
                 p.style_rules += rules;
@@ -145,6 +147,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             Some("script") => {}
             _ => p.text_bytes += len,
         });
+        !matches!(kind, Some("style" | "script"))
     }
 
     /// Detects documents without an XML or DOCTYPE declaration whose root `<html>` element
@@ -349,14 +352,14 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
             // If content to append is text, first attempt to append it to the last child of parent.
             // Else create a new text node and append it to the parent
             NodeOrText::AppendText(text) => {
-                self.count_text(*parent_id, &text);
+                let layout_text = self.count_text(*parent_id, &text);
                 let last_child_id = self.mutr().last_child_id(*parent_id);
                 let has_appended = if let Some(id) = last_child_id {
                     self.mutr().append_text_to_node(id, &text).is_ok()
                 } else {
                     false
                 };
-                if has_appended {
+                if has_appended && layout_text {
                     self.count_long_text(last_child_id.unwrap(), text.len());
                 } else {
                     self.count(|p| p.nodes += 1);
@@ -551,5 +554,16 @@ mod until_tests {
             false
         });
         assert_eq!(last.long_text_bytes, 750_000 - super::LONG_TEXT_BYTES);
+        let css = format!(
+            "<style>{}</style><p>x</p>",
+            "p { color: red }
+"
+            .repeat(5000)
+        );
+        HtmlDocument::from_html_until(&css, DocumentConfig::default(), |p| {
+            last = *p;
+            false
+        });
+        assert_eq!((last.long_text_bytes, last.style_rules), (0, 5000));
     }
 }
