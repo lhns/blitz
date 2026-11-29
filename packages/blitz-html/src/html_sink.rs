@@ -359,8 +359,10 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
                 } else {
                     false
                 };
-                if has_appended && layout_text {
-                    self.count_long_text(last_child_id.unwrap(), text.len());
+                if has_appended {
+                    if layout_text {
+                        self.count_long_text(last_child_id.unwrap(), text.len());
+                    }
                 } else {
                     self.count(|p| p.nodes += 1);
                     let new_child_id = self.mutr().create_text_node(&text);
@@ -565,5 +567,20 @@ mod until_tests {
             false
         });
         assert_eq!((last.long_text_bytes, last.style_rules), (0, 5000));
+        // The 85 KB of CSS spans several chunks but stays one text node, unchanged.
+        let doc = HtmlDocument::from_html(&css, DocumentConfig::default());
+        let texts: Vec<_> = doc
+            .tree()
+            .iter()
+            .filter_map(|(_, n)| n.text_data().map(|t| t.content.clone()))
+            .collect();
+        assert_eq!(texts.len(), 2, "style split into several text nodes");
+        assert!(
+            texts.contains(
+                &"p { color: red }
+"
+                .repeat(5000)
+            )
+        );
     }
 }
