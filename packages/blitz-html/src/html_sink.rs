@@ -67,6 +67,10 @@ pub struct ParseProgress {
     pub input_bytes: usize,
     /// Nodes created: elements, text nodes and comments.
     pub nodes: usize,
+    /// Elements that make a box of their own under the UA stylesheet: every element except
+    /// inline text markup (`span`, `a`, `b`, ...) and unrendered head content. A box costs
+    /// layout memory (a block's text layout, Taffy's per-box data) on top of its node.
+    pub boxes: usize,
     /// Text appended outside `<style>` and `<script>`, in bytes.
     pub text_bytes: usize,
     /// Text appended inside `<style>` (inline CSS), in bytes.
@@ -85,10 +89,18 @@ pub struct ParseProgress {
 /// Length of a text node from which [`ParseProgress::long_text_bytes`] counts.
 pub const LONG_TEXT_BYTES: usize = 16 * 1024;
 
-/// Input fed to the parser between two stop checks: 4-8 KB, ending just before a `<` when
+/// Elements that make no box of their own under the UA stylesheet; see [`ParseProgress::boxes`].
+const NO_BOX: [&str; 44] = [
+    "a", "abbr", "b", "bdi", "bdo", "big", "br", "cite", "code", "data", "dfn", "em", "font", "i",
+    "kbd", "mark", "nobr", "q", "rp", "rt", "ruby", "s", "samp", "small", "span", "strike",
+    "strong", "sub", "sup", "time", "tt", "u", "var", "wbr", "html", "head", "meta", "link",
+    "script", "style", "title", "base", "noscript", "template",
+];
+
+/// Input fed to the parser between two stop checks: 0.5-1 KB, ending just before a `<` when
 /// there is one, so a stop usually falls between tags (a `<` in an attribute, comment or
 /// script can still cut one; the unfinished token is then dropped).
-const CHUNK_BYTES: usize = 4096;
+const CHUNK_BYTES: usize = 512;
 
 impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
     #[track_caller]
@@ -174,8 +186,10 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
     /// closed, and everything already parsed (including `<style>` and `<link>` in the head)
     /// stays. Returns whether the parse stopped early.
     ///
-    /// The stop is checked about every 4 KB of input, just before a `<`. It can fall inside
-    /// the text of a `<style>`, which is then cut short too. XHTML documents are parsed whole.
+    /// The stop is checked about every 512 bytes of input, just before a `<`: tag-dense markup
+    /// such as `<p>x<p>x` makes a box every 4 bytes, so a check every 4 KB let a caller's
+    /// budget overshoot by 1000 boxes. It can fall inside the text of a `<style>`, which is
+    /// then cut short too. XHTML documents are parsed whole.
     pub fn parse_into_mutator_until<'a, 'd>(
         mutr: &'a mut DocumentMutator<'d>,
         html: &str,
@@ -330,8 +344,10 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
                         .split_ascii_whitespace()
                         .any(|v| v.eq_ignore_ascii_case("stylesheet"))
             });
+        let boxed = !NO_BOX.contains(&&*name.local);
         self.count(|p| {
             p.nodes += 1;
+            p.boxes += usize::from(boxed);
             p.stylesheet_links += usize::from(sheet);
         });
         self.mutr().create_element(name, attrs)
@@ -515,10 +531,12 @@ mod until_tests {
             false
         });
         assert_eq!((last.style_rules, last.stylesheet_links), (1, 0));
+        // Boxes: body, table, tbody, tr, td, ul, the 2000 li and p, and the last p; not b.
+        assert_eq!(last.boxes, 6 + 4000 + 1);
         assert!(stopped);
         let nodes = doc.tree().len();
         assert!(
-            nodes > 1000 && nodes < 1500,
+            nodes > 1000 && nodes < 1100,
             "{nodes} nodes after {checks} checks"
         );
         assert!(doc.get_element_by_id("last").is_none());
@@ -543,7 +561,7 @@ mod until_tests {
             p.text_bytes > 100_000
         });
         assert!(stopped);
-        assert!(checks > 10 && checks < 30, "{checks} checks");
+        assert!(checks > 50 && checks < 250, "{checks} checks");
         let text: usize = doc
             .tree()
             .iter()
