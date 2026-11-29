@@ -78,9 +78,9 @@ pub struct ParseProgress {
     pub stylesheet_links: usize,
 }
 
-/// Input fed to the parser between two stop checks. Each chunk ends just before a `<`, so a
-/// stop usually falls between tags (a `<` in an attribute, comment or script can still cut
-/// one; the unfinished token is then dropped).
+/// Input fed to the parser between two stop checks: 4-8 KB, ending just before a `<` when
+/// there is one, so a stop usually falls between tags (a `<` in an attribute, comment or
+/// script can still cut one; the unfinished token is then dropped).
 const CHUNK_BYTES: usize = 4096;
 
 impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
@@ -185,12 +185,16 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             let mut stopped = false;
             while pos < html.len() {
                 // Search bytes: `pos + CHUNK_BYTES` may fall inside a character, but a
-                // '<' byte is always a char boundary.
+                // '<' byte is always a char boundary. Text without a '<' (a long <pre>)
+                // is cut after another chunk at a char boundary, so stops stay frequent.
                 let from = (pos + CHUNK_BYTES).min(html.len());
-                let end = html.as_bytes()[from..]
-                    .iter()
-                    .position(|&b| b == b'<')
-                    .map_or(html.len(), |i| from + i);
+                let limit = (from + CHUNK_BYTES).min(html.len());
+                let end = match html.as_bytes()[from..limit].iter().position(|&b| b == b'<') {
+                    Some(i) => from + i,
+                    None => (limit..=html.len())
+                        .find(|&i| html.is_char_boundary(i))
+                        .unwrap_or(html.len()),
+                };
                 parser.process(StrTendril::from_slice(&html[pos..end]));
                 pos = end;
                 let sink = &parser.tokenizer.sink.sink;
@@ -497,5 +501,26 @@ mod until_tests {
                 panic!("node {id} is detached");
             }
         }
+    }
+
+    #[test]
+    fn long_text_without_tags_is_still_checked_often() {
+        let html = format!(
+            "<!DOCTYPE html><body><pre>{}</pre></body>",
+            "é ".repeat(250_000)
+        );
+        let mut checks = 0;
+        let (doc, stopped) = HtmlDocument::from_html_until(&html, DocumentConfig::default(), |p| {
+            checks += 1;
+            p.text_bytes > 100_000
+        });
+        assert!(stopped);
+        assert!(checks > 10 && checks < 30, "{checks} checks");
+        let text: usize = doc
+            .tree()
+            .iter()
+            .filter_map(|(_, n)| n.text_data().map(|t| t.content.len()))
+            .sum();
+        assert!(text < 120_000, "{text} bytes of text kept");
     }
 }
