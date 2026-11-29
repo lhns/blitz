@@ -1,6 +1,6 @@
 use std::ops::{Deref, DerefMut};
 
-use crate::DocumentHtmlParser;
+use crate::{DocumentHtmlParser, ParseProgress};
 
 use blitz_dom::{BaseDocument, DocGuard, DocGuardMut, Document, DocumentConfig};
 
@@ -44,6 +44,21 @@ impl HtmlDocument {
     /// XHTML documents.
     pub fn from_html(html: &str, config: DocumentConfig) -> Self {
         Self::parse_with(html, config, DocumentHtmlParser::parse_into_mutator)
+    }
+
+    /// Parse HTML like [`from_html`](Self::from_html), stopping early once `stop` returns
+    /// `true` (see [`DocumentHtmlParser::parse_into_mutator_until`]). Returns the document
+    /// and whether it was cut short.
+    pub fn from_html_until(
+        html: &str,
+        config: DocumentConfig,
+        stop: impl FnMut(&ParseProgress) -> bool,
+    ) -> (Self, bool) {
+        let mut doc = BaseDocument::new(config);
+        let mut mutr = doc.mutate();
+        let stopped = DocumentHtmlParser::parse_into_mutator_until(&mut mutr, html, stop);
+        drop(mutr);
+        (HtmlDocument { inner: doc }, stopped)
     }
 
     /// Parse XML (XHTML) into an [`HtmlDocument`]

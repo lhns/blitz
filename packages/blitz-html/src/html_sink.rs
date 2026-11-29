@@ -54,7 +54,29 @@ pub struct DocumentHtmlParser<'m, 'doc> {
     /// The document's quirks mode.
     pub quirks_mode: Cell<QuirksMode>,
     pub is_xml: bool,
+
+    /// What has been parsed so far, for [`parse_into_mutator_until`](Self::parse_into_mutator_until).
+    progress: Cell<ParseProgress>,
 }
+
+/// How much of a document has been parsed: passed to the stop callback of
+/// [`DocumentHtmlParser::parse_into_mutator_until`].
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct ParseProgress {
+    /// Input bytes fed to the parser.
+    pub input_bytes: usize,
+    /// Nodes created: elements, text nodes and comments.
+    pub nodes: usize,
+    /// Text appended outside `<style>` and `<script>`, in bytes.
+    pub text_bytes: usize,
+    /// Text appended inside `<style>` (inline CSS), in bytes.
+    pub style_bytes: usize,
+}
+
+/// Input fed to the parser between two stop checks. Each chunk ends just before a `<`, so a
+/// stop usually falls between tags (a `<` in an attribute, comment or script can still cut
+/// one; the unfinished token is then dropped).
+const CHUNK_BYTES: usize = 4096;
 
 impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
     #[track_caller]
@@ -71,7 +93,27 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             errors: RefCell::new(Vec::new()),
             quirks_mode: Cell::new(QuirksMode::NoQuirks),
             is_xml: false,
+            progress: Cell::new(ParseProgress::default()),
         }
+    }
+
+    fn count(&self, f: impl FnOnce(&mut ParseProgress)) {
+        let mut p = self.progress.get();
+        f(&mut p);
+        self.progress.set(p);
+    }
+
+    fn count_text(&self, parent: NodeId, len: usize) {
+        let kind = self
+            .document_mutator
+            .borrow()
+            .element_name(parent)
+            .map(|n| n.local.clone());
+        self.count(|p| match kind.as_ref().map(|l| l.as_ref()) {
+            Some("style") => p.style_bytes += len,
+            Some("script") => {}
+            _ => p.text_bytes += len,
+        });
     }
 
     /// Detects documents without an XML or DOCTYPE declaration whose root `<html>` element
@@ -89,6 +131,22 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
     }
 
     pub fn parse_into_mutator<'a, 'd>(mutr: &'a mut DocumentMutator<'d>, html: &str) {
+        Self::parse_into_mutator_until(mutr, html, |_| false);
+    }
+
+    /// Like [`parse_into_mutator`](Self::parse_into_mutator), but feeds the input in chunks
+    /// and calls `stop` after each one (the last included). Once it returns `true`, the rest of the input is
+    /// dropped and the parser finishes as if the document ended there: open elements are
+    /// closed, and everything already parsed (including `<style>` and `<link>` in the head)
+    /// stays. Returns whether the parse stopped early.
+    ///
+    /// The stop is checked about every 4 KB of input, just before a `<`. It can fall inside
+    /// the text of a `<style>`, which is then cut short too. XHTML documents are parsed whole.
+    pub fn parse_into_mutator_until<'a, 'd>(
+        mutr: &'a mut DocumentMutator<'d>,
+        html: &str,
+        mut stop: impl FnMut(&ParseProgress) -> bool,
+    ) -> bool {
         let is_xhtml_doc = html.starts_with("<?xml")
             || html.starts_with("<!DOCTYPE") && {
                 let first_line = html.lines().next().unwrap();
@@ -112,11 +170,31 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
                     quirks_mode: QuirksMode::NoQuirks,
                 },
             };
-            html5ever::parse_document(sink, opts)
-                .from_utf8()
-                .read_from(&mut html.as_bytes())
-                .unwrap();
+            let mut parser = html5ever::parse_document(sink, opts);
+            let mut pos = 0;
+            let mut stopped = false;
+            while pos < html.len() {
+                // Search bytes: `pos + CHUNK_BYTES` may fall inside a character, but a
+                // '<' byte is always a char boundary.
+                let from = (pos + CHUNK_BYTES).min(html.len());
+                let end = html.as_bytes()[from..]
+                    .iter()
+                    .position(|&b| b == b'<')
+                    .map_or(html.len(), |i| from + i);
+                parser.process(StrTendril::from_slice(&html[pos..end]));
+                pos = end;
+                let sink = &parser.tokenizer.sink.sink;
+                sink.count(|p| p.input_bytes = pos);
+                // Called after the last chunk too, so the caller sees the final counts.
+                if stop(&sink.progress.get()) && pos < html.len() {
+                    stopped = true;
+                    break;
+                }
+            }
+            parser.finish();
+            return stopped;
         }
+        false
     }
 
     /// Parse the input as XML (XHTML), regardless of its content.
@@ -207,10 +285,12 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
         _flags: ElementFlags,
     ) -> Self::Handle {
         let attrs = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
+        self.count(|p| p.nodes += 1);
         self.mutr().create_element(name, attrs)
     }
 
     fn create_comment(&self, text: StrTendril) -> Self::Handle {
+        self.count(|p| p.nodes += 1);
         self.mutr().create_comment_node(&text)
     }
 
@@ -224,6 +304,7 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
             // If content to append is text, first attempt to append it to the last child of parent.
             // Else create a new text node and append it to the parent
             NodeOrText::AppendText(text) => {
+                self.count_text(*parent_id, text.len());
                 let last_child_id = self.mutr().last_child_id(*parent_id);
                 let has_appended = if let Some(id) = last_child_id {
                     self.mutr().append_text_to_node(id, &text).is_ok()
@@ -231,6 +312,7 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
                     false
                 };
                 if !has_appended {
+                    self.count(|p| p.nodes += 1);
                     let new_child_id = self.mutr().create_text_node(&text);
                     self.mutr().append_children(*parent_id, &[new_child_id]);
                 }
@@ -246,6 +328,10 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
             // If content to append is text, first attempt to append it to the node before sibling_node
             // Else create a new text node and insert it before sibling_node
             NodeOrText::AppendText(text) => {
+                let parent = self.document_mutator.borrow().parent_id(*sibling_id);
+                if let Some(parent) = parent {
+                    self.count_text(parent, text.len());
+                }
                 let previous_sibling_id = self.mutr().previous_sibling_id(*sibling_id);
                 let has_appended = if let Some(id) = previous_sibling_id {
                     self.mutr().append_text_to_node(id, &text).is_ok()
@@ -253,6 +339,7 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
                     false
                 };
                 if !has_appended {
+                    self.count(|p| p.nodes += 1);
                     let new_child_id = self.mutr().create_text_node(&text);
                     self.mutr()
                         .insert_nodes_before(*sibling_id, &[new_child_id]);
@@ -330,4 +417,59 @@ fn parses_some_html() {
     doc.print_tree()
 
     // Now our tree should have some nodes in it
+}
+
+#[cfg(test)]
+mod until_tests {
+    use crate::HtmlDocument;
+    use blitz_dom::DocumentConfig;
+
+    fn page(paragraphs: usize) -> String {
+        let mut html = String::from(
+            "<!DOCTYPE html><html><head><style>p { color: red }</style></head><body><table><tr><td><ul>",
+        );
+        for i in 0..paragraphs {
+            html.push_str(&format!(
+                "<li><p>paragraphe n° <b>{i}</b> — à la fin</p></li>"
+            ));
+        }
+        html.push_str("</ul></td></tr></table><p id=last>end</p></body></html>");
+        html
+    }
+
+    #[test]
+    fn never_stopping_parses_the_whole_page() {
+        let html = page(2000);
+        let whole = HtmlDocument::from_html(&html, DocumentConfig::default());
+        let (until, stopped) =
+            HtmlDocument::from_html_until(&html, DocumentConfig::default(), |_| false);
+        assert!(!stopped);
+        assert_eq!(whole.tree().len(), until.tree().len());
+        assert!(until.get_element_by_id("last").is_some());
+    }
+
+    #[test]
+    fn stopping_keeps_the_head_and_a_valid_prefix() {
+        let html = page(2000);
+        let mut checks = 0;
+        let (doc, stopped) = HtmlDocument::from_html_until(&html, DocumentConfig::default(), |p| {
+            checks += 1;
+            assert!(p.input_bytes > 0 && p.nodes > 0);
+            p.nodes > 1000
+        });
+        assert!(stopped);
+        let nodes = doc.tree().len();
+        assert!(
+            nodes > 1000 && nodes < 1500,
+            "{nodes} nodes after {checks} checks"
+        );
+        assert!(doc.get_element_by_id("last").is_none());
+        // The head's stylesheet was processed, and every node is attached to the tree.
+        assert_eq!(doc.author_stylesheets().count(), 1);
+        for (id, node) in doc.tree().iter() {
+            if id != doc.root_node().id && node.parent.is_none() {
+                panic!("node {id} is detached");
+            }
+        }
+    }
 }
