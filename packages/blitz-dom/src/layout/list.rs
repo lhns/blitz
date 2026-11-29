@@ -1,7 +1,11 @@
+use std::sync::Arc;
+
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::FontFamily;
 use style::computed_values::list_style_type::T as ListStyleType;
+use style::properties::ComputedValues;
+use style::servo_arc::Arc as ServoArc;
 use style::{
     computed_values::list_style_position::T as ListStylePosition, counter_style::CounterStyle,
 };
@@ -9,9 +13,18 @@ use stylo_taffy::CopyStyleGetters;
 
 use crate::{
     BaseDocument,
-    node::{ListItemLayout, ListItemLayoutPosition, Marker},
+    node::{ListItemLayout, ListItemLayoutPosition, Marker, TextBrush},
     stylo_to_parley,
 };
+
+/// Outside marker layouts already built for a list, by item style and marker. Items that share
+/// a style (Stylo's style sharing gives siblings with the same classes the same style) and a
+/// marker (every bullet) share one layout instead of one per item.
+type MarkerCache = Vec<(
+    ServoArc<ComputedValues>,
+    Marker,
+    Arc<parley::Layout<TextBrush>>,
+)>;
 
 pub(super) const BULLET_FONT_FAMILY: &str = "Bullet, monospace, sans-serif";
 
@@ -21,16 +34,26 @@ pub(super) fn collect_list_item_children(
     reversed: bool,
     node_id: NodeId,
 ) {
+    collect_list_item_children_cached(doc, index, reversed, node_id, &mut MarkerCache::new());
+}
+
+fn collect_list_item_children_cached(
+    doc: &mut BaseDocument,
+    index: &mut usize,
+    reversed: bool,
+    node_id: NodeId,
+    cache: &mut MarkerCache,
+) {
     let mut children = doc.nodes[node_id].children.clone();
     if reversed {
         children.reverse();
     }
     for child in children.into_iter() {
-        if let Some(layout) = node_list_item_child(doc, child, *index) {
+        if let Some(layout) = node_list_item_child(doc, child, *index, cache) {
             let node = &mut doc.nodes[child];
             node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
             *index += 1;
-            collect_list_item_children(doc, index, reversed, child);
+            collect_list_item_children_cached(doc, index, reversed, child, cache);
         } else {
             // Unset marker in case it was previously set
             let node = &mut doc.nodes[child];
@@ -46,6 +69,7 @@ fn node_list_item_child(
     doc: &mut BaseDocument,
     child_id: NodeId,
     index: usize,
+    cache: &mut MarkerCache,
 ) -> Option<ListItemLayout> {
     let node = &doc.nodes[child_id];
 
@@ -78,7 +102,13 @@ fn node_list_item_child(
 
     let position = match list_style_position {
         ListStylePosition::Inside => ListItemLayoutPosition::Inside,
-        ListStylePosition::Outside => {
+        ListStylePosition::Outside => 'outside: {
+            if let Some((_, _, layout)) = cache
+                .iter()
+                .find(|(style, m, _)| ServoArc::ptr_eq(style, &styles) && *m == marker)
+            {
+                break 'outside ListItemLayoutPosition::Outside(Arc::clone(layout));
+            }
             let mut parley_style = stylo_to_parley::style(child_id, &styles);
             // The UA stylesheet gives `::marker` `white-space: pre` (CSS Lists 3
             // §3.1). Without it the tree builder collapses the trailing space of
@@ -109,8 +139,15 @@ fn node_list_item_child(
             let mut layout = builder.build().0;
             let width = layout.calculate_content_widths().max;
             layout.break_all_lines(Some(width));
+            layout.shrink_to_fit();
 
-            ListItemLayoutPosition::Outside(Box::new(layout))
+            let layout = Arc::new(layout);
+            cache.push((
+                ServoArc::clone(&styles),
+                marker.clone(),
+                Arc::clone(&layout),
+            ));
+            ListItemLayoutPosition::Outside(layout)
         }
     };
 

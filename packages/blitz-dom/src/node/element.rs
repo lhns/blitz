@@ -995,7 +995,8 @@ pub enum Marker {
 #[derive(Clone)]
 pub enum ListItemLayoutPosition {
     Inside,
-    Outside(Box<parley::Layout<TextBrush>>),
+    /// Shared by the items of a list that have the same marker and style
+    Outside(std::sync::Arc<parley::Layout<TextBrush>>),
 }
 
 impl std::fmt::Debug for ListItemLayout {
