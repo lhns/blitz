@@ -397,6 +397,9 @@ impl BaseDocument {
                         self.viewport.scale(),
                         task.node_id,
                     );
+                    // The layout is kept until the node is rebuilt: drop the builder's slack
+                    layout.layout.shrink_to_fit();
+                    layout.text.shrink_to_fit();
 
                     #[cfg(feature = "parallel-construct")]
                     {

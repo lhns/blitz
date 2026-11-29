@@ -1005,6 +1005,12 @@ impl LayoutPassState<'_> {
             breaker.finish();
         }
 
+        // The final line break of this pass is kept until the next relayout: drop the slack in
+        // the line buffers (earlier measure passes break again into the same buffers)
+        if inputs.run_mode == RunMode::PerformLayout {
+            inline_layout.layout.shrink_to_fit();
+        }
+
         // Propagate the height consumed by floats placed within this container to the
         // enclosing block context (so that the BFC root can contain them)
         #[cfg(feature = "floats")]
