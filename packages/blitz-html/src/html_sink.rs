@@ -73,10 +73,17 @@ pub struct ParseProgress {
     pub style_bytes: usize,
     /// `{` in that text: about one per CSS rule, the unit stylesheet memory scales with.
     pub style_rules: usize,
+    /// Text beyond the first [`LONG_TEXT_BYTES`] of a single text node, in bytes. One huge
+    /// block of text (a long `<pre>`) costs far more per byte to lay out and paint than
+    /// the same text in many blocks, so a caller budgeting memory can charge it extra.
+    pub long_text_bytes: usize,
     /// `<link rel=stylesheet>` elements: their sheets load later, so a caller budgeting
     /// memory can reserve room for them.
     pub stylesheet_links: usize,
 }
+
+/// Length of a text node from which [`ParseProgress::long_text_bytes`] counts.
+pub const LONG_TEXT_BYTES: usize = 16 * 1024;
 
 /// Input fed to the parser between two stop checks: 4-8 KB, ending just before a `<` when
 /// there is one, so a stop usually falls between tags (a `<` in an attribute, comment or
@@ -106,6 +113,20 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
         let mut p = self.progress.get();
         f(&mut p);
         self.progress.set(p);
+    }
+
+    /// After `added` bytes were appended to text node `id`: count what lies past
+    /// `LONG_TEXT_BYTES`.
+    fn count_long_text(&self, id: NodeId, added: usize) {
+        let len = self
+            .document_mutator
+            .borrow()
+            .doc
+            .get_node(id)
+            .and_then(|n| n.text_data())
+            .map_or(0, |t| t.content.len());
+        let long = len.saturating_sub(LONG_TEXT_BYTES).min(added);
+        self.count(|p| p.long_text_bytes += long);
     }
 
     fn count_text(&self, parent: NodeId, text: &str) {
@@ -335,7 +356,9 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
                 } else {
                     false
                 };
-                if !has_appended {
+                if has_appended {
+                    self.count_long_text(last_child_id.unwrap(), text.len());
+                } else {
                     self.count(|p| p.nodes += 1);
                     let new_child_id = self.mutr().create_text_node(&text);
                     self.mutr().append_children(*parent_id, &[new_child_id]);
@@ -522,5 +545,11 @@ mod until_tests {
             .filter_map(|(_, n)| n.text_data().map(|t| t.content.len()))
             .sum();
         assert!(text < 120_000, "{text} bytes of text kept");
+        let mut last = Default::default();
+        HtmlDocument::from_html_until(&html, DocumentConfig::default(), |p| {
+            last = *p;
+            false
+        });
+        assert_eq!(last.long_text_bytes, 750_000 - super::LONG_TEXT_BYTES);
     }
 }
