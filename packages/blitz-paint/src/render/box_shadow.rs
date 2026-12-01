@@ -100,13 +100,14 @@ impl ElementCx<'_, '_> {
         };
         // An unclipped outset shadow lies under the box's own opaque background, which hides
         // it wherever the box covers a pixel fully. A blurred shadow costs per pixel on a CPU
-        // rasterizer, so it is drawn only around a whole-pixel hole inside that cover: four
-        // non-overlapping whole-pixel clip rects, inside which every pixel is drawn exactly as
-        // before, and the hole's pixels end up the background either way.
-        let hole = (kind == BoxShadowKind::OutsetUnclipped && std_dev > 0.0)
-            .then(|| covered_hole(box_shape, self.transform))
+        // rasterizer, so it is drawn only outside a whole-pixel cross inside that cover (the
+        // box inset by its corners across, and by a pixel along, each axis): eight
+        // non-overlapping whole-pixel clip rects, inside which every pixel is drawn as before,
+        // and the cross's pixels end up the background either way.
+        let cross = (kind == BoxShadowKind::OutsetUnclipped && std_dev > 0.0)
+            .then(|| covered_cross(box_shape, self.transform))
             .flatten();
-        let Some(hole) = hole else {
+        let Some((h, v)) = cross else {
             draw(scene);
             return;
         };
@@ -117,16 +118,23 @@ impl ElementCx<'_, '_> {
             .expand()
             .inflate(1.0, 1.0);
         let (x0, y0, x1, y1) = (
-            extent.x0.min(hole.x0),
-            extent.y0.min(hole.y0),
-            extent.x1.max(hole.x1),
-            extent.y1.max(hole.y1),
+            extent.x0.min(h.x0),
+            extent.y0.min(v.y0),
+            extent.x1.max(h.x1),
+            extent.y1.max(v.y1),
         );
         for clip in [
-            Rect::new(x0, y0, x1, hole.y0),
-            Rect::new(x0, hole.y1, x1, y1),
-            Rect::new(x0, hole.y0, hole.x0, hole.y1),
-            Rect::new(hole.x1, hole.y0, x1, hole.y1),
+            // Above and below the cross.
+            Rect::new(x0, y0, x1, v.y0),
+            Rect::new(x0, v.y1, x1, y1),
+            // Beside its vertical bar, above and below its horizontal bar.
+            Rect::new(x0, v.y0, v.x0, h.y0),
+            Rect::new(v.x1, v.y0, x1, h.y0),
+            Rect::new(x0, h.y1, v.x0, v.y1),
+            Rect::new(v.x1, h.y1, x1, v.y1),
+            // Beside its horizontal bar.
+            Rect::new(x0, h.y0, h.x0, h.y1),
+            Rect::new(h.x1, h.y0, x1, h.y1),
         ] {
             if clip.width() > 0.0 && clip.height() > 0.0 {
                 scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
@@ -137,10 +145,11 @@ impl ElementCx<'_, '_> {
     }
 }
 
-/// The largest whole-pixel device rect that `box_shape`, drawn with `transform`, covers
-/// fully: the box inset by its largest corner radius and a pixel. `None` unless the
-/// transform only scales and translates, or when no such pixel is left.
-fn covered_hole(box_shape: &NonUniformRoundedRect, transform: Affine) -> Option<Rect> {
+/// Two whole-pixel device rects that `box_shape`, drawn with `transform`, covers fully: the
+/// box inset by its largest corner radius and a pixel across one axis and by a pixel along
+/// the other (`(wide, tall)`). `None` unless the transform only scales and translates, or
+/// when no such pixel is left.
+fn covered_cross(box_shape: &NonUniformRoundedRect, transform: Affine) -> Option<(Rect, Rect)> {
     let [a, b, c, d, _, _] = transform.as_coeffs();
     if b != 0.0 || c != 0.0 || a <= 0.0 || d <= 0.0 {
         return None;
@@ -149,16 +158,28 @@ fn covered_hole(box_shape: &NonUniformRoundedRect, transform: Affine) -> Option<
     let corner = [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
         .iter()
         .fold(0.0f64, |m, v| m.max(v.x).max(v.y));
-    let inner = box_shape.rect.inset(-corner);
-    if inner.width() <= 0.0 || inner.height() <= 0.0 {
-        return None;
-    }
-    let device = transform.transform_rect_bbox(inner).inset(-1.0);
-    let hole = Rect::new(
-        device.x0.ceil(),
-        device.y0.ceil(),
-        device.x1.floor(),
-        device.y1.floor(),
-    );
-    (hole.is_finite() && hole.width() > 0.0 && hole.height() > 0.0).then_some(hole)
+    let pixels = |inner: Rect| {
+        let device = transform.transform_rect_bbox(inner).inset(-1.0);
+        let r = Rect::new(
+            device.x0.ceil(),
+            device.y0.ceil(),
+            device.x1.floor(),
+            device.y1.floor(),
+        );
+        (r.is_finite() && r.width() > 0.0 && r.height() > 0.0).then_some(r)
+    };
+    let rect = box_shape.rect;
+    let wide = pixels(Rect::new(
+        rect.x0,
+        rect.y0 + corner,
+        rect.x1,
+        rect.y1 - corner,
+    ))?;
+    let tall = pixels(Rect::new(
+        rect.x0 + corner,
+        rect.y0,
+        rect.x1 - corner,
+        rect.y1,
+    ))?;
+    Some((wide, tall))
 }
