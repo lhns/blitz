@@ -295,6 +295,18 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
     }
 
+    /// The canvas in scene coordinates, for culling text. Both origins are covered, the
+    /// scene's and the initial offset that `paint_scene` places the document at.
+    pub(crate) fn canvas_rect(&self) -> Rect {
+        let (w, h) = (f64::from(self.width), f64::from(self.height));
+        Rect::new(0.0, 0.0, w, h).union(Rect::new(
+            self.initial_x,
+            self.initial_y,
+            self.initial_x + w,
+            self.initial_y + h,
+        ))
+    }
+
     fn node_transform(&self, node: &Node, parent: Affine) -> Affine {
         let location = node.final_layout().location;
         parent
@@ -425,6 +437,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         scale: self.scale,
                         brush_override: Some(Color::BLACK),
                         brush_node: None,
+                        cull: None,
                     },
                     node.id,
                     &mut self.draw_text_context.borrow_mut(),
@@ -1074,6 +1087,7 @@ impl ElementCx<'_, '_> {
                     scale: self.scale,
                     brush_override: None,
                     brush_node: None,
+                    cull: Some(self.context.canvas_rect()),
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1161,6 +1175,7 @@ impl ElementCx<'_, '_> {
                     scale: self.scale,
                     brush_override,
                     brush_node: None,
+                    cull: None,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1222,6 +1237,7 @@ impl ElementCx<'_, '_> {
                     brush_override: None,
                     // The marker layout may be shared with other items: paint it as this one
                     brush_node: Some(self.node.id),
+                    cull: Some(self.context.canvas_rect()),
                 },
                 self.node.id,
                 &mut draw_text_context,

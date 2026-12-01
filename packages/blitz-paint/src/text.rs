@@ -4,6 +4,7 @@ use blitz_dom::{BaseDocument, NodeId, node::TextBrush};
 use kurbo::{Affine, Rect};
 use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
 use peniko::Fill;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::color::{Color, ToColorColor as _};
@@ -91,6 +92,78 @@ pub(crate) struct DrawTextContext {
     deco_boxes: Vec<LineDecoration>,
     run_records: Vec<RunRecord>,
     win_ascent_ratios: WinAscentCache,
+    ink_bounds: InkBoundsCache,
+}
+
+/// Per font face: the head table's glyph bounding box over units per em, `[x0, y0, x1, y1]`
+/// (y up), or `None` when it need not bound what the face draws.
+type InkBoundsCache = HashMap<(u64, u32), Option<[f32; 4]>>;
+
+fn ink_bounds_ratio(font: &parley::FontData) -> Option<[f32; 4]> {
+    use skrifa::raw::{FontRef, TableProvider as _, types::Tag};
+    let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+    // The head box bounds outlines (`glyf`, `CFF`), not bitmaps, colour layers or SVG glyphs.
+    for tag in [b"CBDT", b"EBDT", b"sbix", b"COLR", b"SVG "] {
+        if font_ref.table_data(Tag::new(tag)).is_some() {
+            return None;
+        }
+    }
+    let head = font_ref.head().ok()?;
+    let upem = f32::from(head.units_per_em());
+    if upem <= 0.0 {
+        return None;
+    }
+    Some([head.x_min(), head.y_min(), head.x_max(), head.y_max()].map(|v| f32::from(v) / upem))
+}
+
+/// Whether no ink of `glyph_run` can land inside `cull` (scene coordinates) when drawn with
+/// `transform`. Conservative: the font's head box around every glyph origin, widened by the
+/// synthetic skew, plus a pad far larger than hinting, emboldening and anti-aliasing move ink.
+/// Variable instances and faces without a usable head box are never culled.
+fn glyph_run_outside(
+    glyph_run: &GlyphRun<'_, TextBrush>,
+    transform: Affine,
+    cull: Rect,
+    cache: &mut InkBoundsCache,
+) -> bool {
+    let run = glyph_run.run();
+    let coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
+    if coords.iter().any(|&c| c != 0) {
+        return false;
+    }
+    let font = run.font();
+    let Some([x0, y0, x1, y1]) = *cache
+        .entry((font.data.id(), font.index))
+        .or_insert_with(|| ink_bounds_ratio(font))
+    else {
+        return false;
+    };
+    let size = f64::from(run.font_size());
+    let skew = run
+        .synthesis()
+        .skew()
+        .map_or(0.0, |angle| angle.to_radians().tan().abs() as f64);
+    let (top, bottom) = (f64::from(y1) * size, f64::from(y0) * size);
+    let pad = 0.25 * size + 2.0 + skew * top.abs().max(bottom.abs());
+    let mut ink: Option<Rect> = None;
+    for glyph in glyph_run.positioned_glyphs() {
+        let (gx, gy) = (f64::from(glyph.x), f64::from(glyph.y));
+        let r = Rect::new(
+            gx + f64::from(x0) * size - pad,
+            gy - top - pad,
+            gx + f64::from(x1) * size + pad,
+            gy - bottom + pad,
+        );
+        ink = Some(ink.map_or(r, |i| i.union(r)));
+    }
+    let Some(ink) = ink else {
+        return true;
+    };
+    let screen = transform.transform_rect_bbox(ink);
+    if !screen.is_finite() {
+        return false;
+    }
+    screen.x1 < cull.x0 || screen.x0 > cull.x1 || screen.y1 < cull.y0 || screen.y0 > cull.y1
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +173,9 @@ pub(crate) struct TextPaintOptions {
     /// Paint every run as if its brush were this node: a layout shared between nodes (an
     /// outside list marker) takes its colour, shadows and decorations from the node painted.
     pub brush_node: Option<NodeId>,
+    /// The canvas in scene coordinates: glyph runs that cannot reach it are not drawn.
+    /// Their shadows and decorations still are, and cost little.
+    pub cull: Option<Rect>,
 }
 
 pub(crate) fn stroke_text<'a>(
@@ -115,6 +191,7 @@ pub(crate) fn stroke_text<'a>(
         scale,
         brush_override,
         brush_node,
+        cull,
     } = options;
     let DrawTextContext {
         stack,
@@ -122,6 +199,7 @@ pub(crate) fn stroke_text<'a>(
         deco_boxes,
         run_records,
         win_ascent_ratios,
+        ink_bounds,
     } = context;
     stack.clear();
     path_scratch.clear();
@@ -284,6 +362,9 @@ pub(crate) fn stroke_text<'a>(
 
         // Pass 3: the glyphs themselves.
         for (glyph_run, record) in glyph_runs(&line).zip(run_records.iter()) {
+            if cull.is_some_and(|c| glyph_run_outside(&glyph_run, transform, c, ink_bounds)) {
+                continue;
+            }
             draw_glyph_run(scene, &glyph_run, record.fill_color, transform);
         }
 
