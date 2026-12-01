@@ -3,7 +3,8 @@ use super::background::get_cyclic;
 use crate::color::{Color, ToColorColor as _};
 use anyrender::{BoxShadowKind, NonUniformRoundedRect, PaintScene};
 use blitz_dom::CopyStyleGetters;
-use kurbo::Vec2;
+use kurbo::{Affine, Rect, Shape as _, Vec2};
+use peniko::Fill;
 use style::properties::generated::longhands::background_clip::single_value::computed_value::T as StyloBackgroundClip;
 use style::values::computed::BoxShadow;
 
@@ -60,9 +61,9 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_box_shadow(
+    fn draw_box_shadow<S: PaintScene>(
         &self,
-        scene: &mut impl PaintScene,
+        scene: &mut S,
         shadow: &BoxShadow,
         box_shape: &NonUniformRoundedRect,
         kind: BoxShadowKind,
@@ -85,14 +86,79 @@ impl ElementCx<'_, '_> {
         // The standard deviation of a CSS shadow's blur is half of its blur radius
         let std_dev = shadow.base.blur.px() as f64 * self.scale / 2.0;
 
-        scene.draw_box_shadow(
-            self.transform,
-            box_shape,
-            offset,
-            spread,
-            std_dev,
-            shadow_color,
-            kind,
+        let transform = self.transform;
+        let draw = |scene: &mut S| {
+            scene.draw_box_shadow(
+                transform,
+                box_shape,
+                offset,
+                spread,
+                std_dev,
+                shadow_color,
+                kind,
+            )
+        };
+        // An unclipped outset shadow lies under the box's own opaque background, which hides
+        // it wherever the box covers a pixel fully. A blurred shadow costs per pixel on a CPU
+        // rasterizer, so it is drawn only around a whole-pixel hole inside that cover: four
+        // non-overlapping whole-pixel clip rects, inside which every pixel is drawn exactly as
+        // before, and the hole's pixels end up the background either way.
+        let hole = (kind == BoxShadowKind::OutsetUnclipped && std_dev > 0.0)
+            .then(|| covered_hole(box_shape, self.transform))
+            .flatten();
+        let Some(hole) = hole else {
+            draw(scene);
+            return;
+        };
+        let geometry = anyrender::BoxShadowGeometry::new(box_shape, offset, spread, std_dev, kind);
+        let extent = self
+            .transform
+            .transform_rect_bbox(geometry.area.bounding_box())
+            .expand()
+            .inflate(1.0, 1.0);
+        let (x0, y0, x1, y1) = (
+            extent.x0.min(hole.x0),
+            extent.y0.min(hole.y0),
+            extent.x1.max(hole.x1),
+            extent.y1.max(hole.y1),
         );
+        for clip in [
+            Rect::new(x0, y0, x1, hole.y0),
+            Rect::new(x0, hole.y1, x1, y1),
+            Rect::new(x0, hole.y0, hole.x0, hole.y1),
+            Rect::new(hole.x1, hole.y0, x1, hole.y1),
+        ] {
+            if clip.width() > 0.0 && clip.height() > 0.0 {
+                scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
+                draw(scene);
+                scene.pop_layer();
+            }
+        }
     }
+}
+
+/// The largest whole-pixel device rect that `box_shape`, drawn with `transform`, covers
+/// fully: the box inset by its largest corner radius and a pixel. `None` unless the
+/// transform only scales and translates, or when no such pixel is left.
+fn covered_hole(box_shape: &NonUniformRoundedRect, transform: Affine) -> Option<Rect> {
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    if b != 0.0 || c != 0.0 || a <= 0.0 || d <= 0.0 {
+        return None;
+    }
+    let r = &box_shape.radii;
+    let corner = [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+        .iter()
+        .fold(0.0f64, |m, v| m.max(v.x).max(v.y));
+    let inner = box_shape.rect.inset(-corner);
+    if inner.width() <= 0.0 || inner.height() <= 0.0 {
+        return None;
+    }
+    let device = transform.transform_rect_bbox(inner).inset(-1.0);
+    let hole = Rect::new(
+        device.x0.ceil(),
+        device.y0.ceil(),
+        device.x1.floor(),
+        device.y1.floor(),
+    );
+    (hole.is_finite() && hole.width() > 0.0 && hole.height() > 0.0).then_some(hole)
 }
