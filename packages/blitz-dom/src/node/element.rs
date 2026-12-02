@@ -573,14 +573,14 @@ impl ElementData {
 
     pub fn raster_image_data(&self) -> Option<&RasterImageData> {
         match self.image_data()? {
-            ImageData::Raster(data) => Some(data),
+            ImageData::Raster(data) => Some(&**data),
             _ => None,
         }
     }
 
     pub fn raster_image_data_mut(&mut self) -> Option<&mut RasterImageData> {
         match self.image_data_mut()? {
-            ImageData::Raster(data) => Some(data),
+            ImageData::Raster(data) => Some(&mut **data),
             _ => None,
         }
     }
@@ -923,7 +923,8 @@ impl RasterImageData {
 
 #[derive(Debug, Clone)]
 pub enum ImageData {
-    Raster(RasterImageData),
+    /// Boxed: `ImageData` sits inline in every element's background and mask layers.
+    Raster(Box<RasterImageData>),
     #[cfg(feature = "svg")]
     Svg(SvgImageData),
     None,

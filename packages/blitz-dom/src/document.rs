@@ -1614,7 +1614,7 @@ impl BaseDocument {
             }
             Resource::Image(_kind, raster) => {
                 // Create the ImageData and cache it
-                let image = ImageData::Raster(raster);
+                let image = ImageData::Raster(Box::new(raster));
 
                 let Some(url) = res.resolved_url.as_ref() else {
                     return;
