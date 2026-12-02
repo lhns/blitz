@@ -34,6 +34,19 @@ pub trait NetProvider: Send + Sync + 'static {
 pub trait NetHandler: Send + Sync + 'static {
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes);
 
+    /// Called with an image the provider decoded itself: `rgba` is `size.0 * size.1` RGBA8
+    /// pixels, of an image whose intrinsic size is `natural`. A smaller `size` keeps the image's
+    /// layout and paints it scaled up. Handlers that take no images report an error.
+    fn pixels(
+        self: Box<Self>,
+        resolved_url: String,
+        _natural: (u32, u32),
+        _size: (u32, u32),
+        _rgba: Arc<Vec<u8>>,
+    ) {
+        self.error(resolved_url, "decoded pixels not accepted here".into())
+    }
+
     /// Called when fetching fails, including HTTP error statuses and cancellation.
     fn error(self: Box<Self>, _url: String, _error: String) {}
 }

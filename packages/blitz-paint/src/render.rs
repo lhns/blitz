@@ -1453,9 +1453,10 @@ impl ElementCx<'_, '_> {
                 width: width as f32,
                 height: height as f32,
             };
+            // Sized by the intrinsic size; the pixels may be fewer (decoded at reduced size).
             let object_size = taffy::Size {
-                width: image.width as f32,
-                height: image.height as f32,
+                width: image.natural_width as f32,
+                height: image.natural_height as f32,
             };
             let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
 
@@ -1469,8 +1470,8 @@ impl ElementCx<'_, '_> {
             let x = x + x_offset.px() as f64;
             let y = y + y_offset.px() as f64;
 
-            let x_scale = paint_size.width as f64 / object_size.width as f64;
-            let y_scale = paint_size.height as f64 / object_size.height as f64;
+            let x_scale = paint_size.width as f64 / image.width as f64;
+            let y_scale = paint_size.height as f64 / image.height as f64;
             let transform = self
                 .transform
                 .pre_translate(Vec2 { x, y })

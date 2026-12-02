@@ -26,7 +26,7 @@ use blitz_traits::shell::ShellProvider;
 
 use url::Url;
 
-use crate::{document::DocumentEvent, util::ImageType};
+use crate::{document::DocumentEvent, node::RasterImageData, util::ImageType};
 
 pub(crate) fn stamped_request(url: Url, signal: Option<&AbortSignal>) -> Request {
     let mut req = Request::get(url);
@@ -61,7 +61,7 @@ pub struct FontFaceOverrides {
 
 #[derive(Clone, Debug)]
 pub enum Resource {
-    Image(ImageType, u32, u32, Arc<Vec<u8>>),
+    Image(ImageType, RasterImageData),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
     Css(DocumentStyleSheet),
@@ -611,6 +611,27 @@ impl NetHandler for ResourceHandler<ImageHandler> {
         let result = self.data.parse(bytes);
         self.respond(resolved_url, result)
     }
+
+    fn pixels(
+        self: Box<Self>,
+        resolved_url: String,
+        natural: (u32, u32),
+        size: (u32, u32),
+        rgba: Arc<Vec<u8>>,
+    ) {
+        let result = if rgba.len() as u64 == u64::from(size.0) * u64::from(size.1) * 4 {
+            let image = RasterImageData::with_natural_size(natural, size, rgba);
+            Ok(Resource::Image(self.data.kind, image))
+        } else {
+            Err(format!(
+                "{} bytes for {}x{} RGBA pixels",
+                rgba.len(),
+                size.0,
+                size.1
+            ))
+        };
+        self.respond(resolved_url, result)
+    }
 }
 
 impl ImageHandler {
@@ -626,9 +647,7 @@ impl ImageHandler {
                 let raw_rgba8_data = image.into_rgba8().into_raw();
                 return Ok(Resource::Image(
                     self.kind,
-                    width,
-                    height,
-                    Arc::new(raw_rgba8_data),
+                    RasterImageData::new(width, height, Arc::new(raw_rgba8_data)),
                 ));
             }
             Err(e) => e.to_string(),

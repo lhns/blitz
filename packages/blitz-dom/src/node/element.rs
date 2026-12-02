@@ -892,18 +892,30 @@ impl ElementData {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RasterImageData {
-    /// The width of the image
+    /// The width of the pixel data
     pub width: u32,
-    /// The height of the image
+    /// The height of the pixel data
     pub height: u32,
+    /// The intrinsic width, which layout and object sizing use. Equal to `width` unless the
+    /// image was decoded at reduced size; paint then scales the pixels up.
+    pub natural_width: u32,
+    /// The intrinsic height (see `natural_width`)
+    pub natural_height: u32,
     /// The raw image data in RGBA8 format
     pub data: Blob<u8>,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
+        Self::with_natural_size((width, height), (width, height), data)
+    }
+
+    /// Pixels of `size` standing for an image whose intrinsic size is `natural`.
+    pub fn with_natural_size(natural: (u32, u32), size: (u32, u32), data: Arc<Vec<u8>>) -> Self {
         Self {
-            width,
-            height,
+            width: size.0,
+            height: size.1,
+            natural_width: natural.0,
+            natural_height: natural.1,
             data: Blob::new(data),
         }
     }

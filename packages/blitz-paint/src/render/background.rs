@@ -532,14 +532,16 @@ impl ElementCx<'_, '_> {
             (self.box_rect(layer.origin), self.transform)
         };
 
+        // Sized by the intrinsic size; tiled and scaled in pixels, which may be fewer.
         let image_width = image_data.width as f64;
         let image_height = image_data.height as f64;
+        let natural = (image_data.natural_width, image_data.natural_height);
 
         let (bg_pos, bg_size) = compute_layer_position_and_size(
             layer,
             origin_rect.width() / self.scale,
             origin_rect.height() / self.scale,
-            BackgroundSizeComputeMode::Size(image_width as f32, image_height as f32),
+            BackgroundSizeComputeMode::Size(natural.0 as f32, natural.1 as f32),
         );
 
         let bg_pos = (bg_pos.to_vec2() * self.scale).to_point();
