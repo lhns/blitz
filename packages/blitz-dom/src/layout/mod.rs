@@ -488,6 +488,18 @@ impl LayoutPassState<'_> {
                             }
                             ImageData::None => (IntrinsicSizes::default(), taffy::Size::ZERO),
                         },
+                        #[cfg(feature = "svg-path")]
+                        SpecialElementData::SvgPath(svg) => {
+                            let (width, height, ratio) = svg.intrinsic_sizes();
+                            (
+                                IntrinsicSizes {
+                                    width,
+                                    height,
+                                    ratio,
+                                },
+                                DEFAULT_OBJECT_SIZE,
+                            )
+                        }
                         SpecialElementData::Canvas(_)
                         | SpecialElementData::SubDocument(_)
                         | SpecialElementData::None => {

@@ -10,6 +10,8 @@ mod serialize;
 mod stylo_data;
 #[cfg(feature = "svg")]
 mod svg;
+#[cfg(feature = "svg-path")]
+mod svg_path;
 mod text;
 
 pub use attributes::{Attribute, Attributes};
@@ -28,6 +30,8 @@ pub use scrollbar::{ScrollbarColor, ScrollbarRef, ScrollbarWidth};
 pub use stylo_data::ComputedStyleRef;
 #[cfg(feature = "svg")]
 pub use svg::{SvgImageData, SvgIntrinsicDimensions};
+#[cfg(feature = "svg-path")]
+pub use svg_path::{SvgPath, SvgPathData};
 pub use text::{
     GeneratedTextInputEvent, INLINE_BOX_CHAR, TextBrush, TextInputData, TextInputPlaceholder,
     TextLayout,

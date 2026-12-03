@@ -379,6 +379,9 @@ pub enum SpecialElementData {
     Stylesheet(DocumentStyleSheet),
     /// An \<img\> element's image data
     Image(Box<ImageData>),
+    /// A path-only inline \<svg\> (feature `svg-path`)
+    #[cfg(feature = "svg-path")]
+    SvgPath(Box<super::SvgPathData>),
     /// A \<canvas\> element's custom paint source
     Canvas(CanvasData),
     /// Pre-computed table layout data
@@ -403,6 +406,8 @@ impl Clone for SpecialElementData {
             Self::CustomWidget(_) => Self::None, // TODO
             Self::Stylesheet(data) => Self::Stylesheet(data.clone()),
             Self::Image(data) => Self::Image(data.clone()),
+            #[cfg(feature = "svg-path")]
+            Self::SvgPath(data) => Self::SvgPath(data.clone()),
             Self::Canvas(data) => Self::Canvas(data.clone()),
             Self::TableRoot(data) => Self::TableRoot(data.clone()),
             Self::TextInput(data) => Self::TextInput(data.clone()),
@@ -615,6 +620,14 @@ impl ElementData {
     pub fn svg_data(&self) -> Option<&usvg::Tree> {
         match self.image_data()? {
             ImageData::Svg(data) => Some(&data.tree),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "svg-path")]
+    pub fn svg_path_data(&self) -> Option<&super::SvgPathData> {
+        match &self.special_data {
+            SpecialElementData::SvgPath(data) => Some(data),
             _ => None,
         }
     }
@@ -980,6 +993,8 @@ impl std::fmt::Debug for SpecialElementData {
                 ImageData::Svg(_) => f.write_str("NodeSpecificData::Image(Svg)"),
                 ImageData::None => f.write_str("NodeSpecificData::Image(None)"),
             },
+            #[cfg(feature = "svg-path")]
+            SpecialElementData::SvgPath(_) => f.write_str("NodeSpecificData::SvgPath"),
             SpecialElementData::Canvas(_) => f.write_str("NodeSpecificData::Canvas"),
             SpecialElementData::TableRoot(_) => f.write_str("NodeSpecificData::TableRoot"),
             SpecialElementData::TextInput(_) => f.write_str("NodeSpecificData::TextInput"),

@@ -499,6 +499,22 @@ fn collect_layout_children_with_wrap(
             return;
         }
 
+        // Path-only inline SVG: a replaced element whose paths are read here. Unsupported
+        // content stays blank but sized, and no descendant gets a box (as with `svg`).
+        #[cfg(feature = "svg-path")]
+        if matches!(tag_name, "svg") {
+            doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
+                doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
+            });
+            let data = crate::node::SvgPathData::from_dom(doc, container_node_id);
+            doc.get_node_mut(container_node_id)
+                .unwrap()
+                .element_data_mut()
+                .unwrap()
+                .special_data = SpecialElementData::SvgPath(Box::new(data));
+            return;
+        }
+
         //Only ol tags have start and reversed attributes
         let (mut index, reversed) = if tag_name == "ol" {
             (

@@ -1097,3 +1097,41 @@ fn dropping_a_host_with_slotted_children() {
     assert!(doc.get_node(slot).is_none());
     doc.resolve(0.0);
 }
+
+// `svg` wins when both are on.
+#[cfg(all(feature = "svg-path", not(feature = "svg")))]
+#[test]
+fn a_path_only_svg_in_a_shadow_root_gets_its_paths() {
+    let (mut doc, body) = document("");
+    let svg = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let svg_attr = |name: &str, value: &str| Attribute {
+            name: QualName::new(None, ns!(), LocalName::from(name)),
+            value: value.to_string(),
+        };
+        let svg = m.create_element(
+            QualName::new(None, ns!(svg), LocalName::from("svg")),
+            // Block, so its width doesn't depend on fonts for the inline line box
+            // (none are loaded without `system-fonts`).
+            vec![
+                svg_attr("viewBox", "0 0 24 24"),
+                svg_attr("width", "24"),
+                svg_attr("style", "display: block"),
+            ],
+        );
+        let path = m.create_element(
+            QualName::new(None, ns!(svg), LocalName::from("path")),
+            vec![svg_attr("d", "M0 0H24V24H0Z")],
+        );
+        m.append_children(svg, &[path]);
+        m.append_children(root, &[svg]);
+        svg
+    };
+    doc.resolve(0.0);
+    let data = doc.nodes[svg].element_data().unwrap().svg_path_data();
+    assert_eq!(data.map(|d| d.paths.len()), Some(1));
+    assert_eq!(doc.get_client_bounding_rect(svg).unwrap().width, 24.0);
+}

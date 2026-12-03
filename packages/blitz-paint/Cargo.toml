@@ -13,6 +13,8 @@ rust-version.workspace = true
 default = ["svg"]
 tracing = ["dep:tracing"]
 svg = ["dep:anyrender_svg", "blitz-dom/svg"]
+# Path-only inline `<svg>` icons without usvg (blitz-dom/src/node/svg_path.rs).
+svg-path = ["blitz-dom/svg-path"]
 custom-widget = ["blitz-dom/custom-widget"]
 font-embolden = []
 apple-font-embolden = []
