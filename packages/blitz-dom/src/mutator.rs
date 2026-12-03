@@ -936,6 +936,18 @@ impl DocumentMutator<'_> {
         // are still intact; the state is transferred after the children are reattached.
         let mut focus_within_old_chain: Option<Vec<NodeId>> = None;
 
+        // Whether each child was in a shadow tree before the move: ids in shadow trees stay
+        // out of the document's id map.
+        #[cfg(feature = "shadow-dom")]
+        let was_in_shadow: Vec<(NodeId, bool)> = if self.doc.has_shadow_roots() {
+            child_ids
+                .iter()
+                .map(|id| (*id, self.in_shadow_tree(*id)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // Detach the children from their old parents *before* inserting them into
         // the new parent (matching DOM `insertBefore` semantics). If a child is
         // being moved within the same parent then detaching it after insertion
@@ -1013,9 +1025,20 @@ impl DocumentMutator<'_> {
             } else if !new_parent_is_in_document && child_was_in_doc {
                 self.process_removed_subtree(child_id);
             } else if new_parent_is_in_document {
-                // Moved within the document: its sheets may now belong to another scope.
+                // Moved within the document: its sheets and ids may now belong to another
+                // scope.
                 #[cfg(feature = "shadow-dom")]
-                self.doc.rescope_stylesheets(child_id);
+                {
+                    self.doc.rescope_stylesheets(child_id);
+                    let now_in_shadow = self.in_shadow_tree(child_id);
+                    let was = was_in_shadow
+                        .iter()
+                        .find(|(id, _)| *id == child_id)
+                        .is_some_and(|(_, was)| *was);
+                    if was != now_in_shadow {
+                        self.doc.rescope_ids(child_id, now_in_shadow);
+                    }
+                }
             }
         }
 

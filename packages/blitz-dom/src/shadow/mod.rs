@@ -791,6 +791,14 @@ impl BaseDocument {
     fn drop_styles_of_subtree(&mut self, id: NodeId) {
         self.iter_subtree_with_shadow_mut(id, false, |id, doc, _| {
             let node = &mut doc.nodes[id];
+            // No box either: box queries must not see the last layout.
+            node.layout_parent.set(None);
+            *node.layout_children.borrow_mut() = None;
+            *node.paint_children.borrow_mut() = None;
+            if let Some(element) = node.data.downcast_element_mut() {
+                element.layout_data = None;
+                element.inline_layout_data = None;
+            }
             if node.has_snapshot() {
                 let opaque = node.opaque();
                 doc.snapshots.remove(&opaque);
@@ -803,6 +811,23 @@ impl BaseDocument {
                 }
             }
         });
+    }
+
+    /// The subtree `id` moved into (`in_shadow`) or out of a shadow tree within the document:
+    /// its ids leave or join the document's id map. Nested shadow trees stay out.
+    pub(crate) fn rescope_ids(&mut self, id: NodeId, in_shadow: bool) {
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            stack.extend(node.children.iter().copied());
+            if let Some(value) = node.attr(local_name!("id")).map(ToString::to_string) {
+                if in_shadow {
+                    self.remove_from_id_map(&value, id);
+                } else {
+                    self.add_to_id_map(&value, id);
+                }
+            }
+        }
     }
 
     /// Nodes that were assigned to `slot` and still point at it but no longer belong to

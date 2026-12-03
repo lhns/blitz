@@ -15,6 +15,23 @@ impl BaseDocument {
     /// Find the node with the specified id attribute (if one exists).
     /// If multiple nodes have the same id, the first in tree order is returned.
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
+        // Ids in shadow trees are scoped to their tree (the map keeps them out; this guards
+        // the lookup too).
+        #[cfg(feature = "shadow-dom")]
+        if self.has_shadow_roots() {
+            let in_document: SmallVec<[NodeId; 1]> = self
+                .nodes_to_id
+                .get(id)?
+                .iter()
+                .copied()
+                .filter(|node| self.nodes[*node].containing_shadow_root_id().is_none())
+                .collect();
+            return match in_document.as_slice() {
+                [] => None,
+                [node_id] => Some(*node_id),
+                candidates => self.first_in_tree_order(candidates),
+            };
+        }
         match self.nodes_to_id.get(id)?.as_slice() {
             [] => None,
             [node_id] => Some(*node_id),

@@ -940,3 +940,137 @@ fn host_context_matches_across_shadow_boundaries() {
     doc.mutate().set_custom_state(outer, &hidden, true);
     assert!(doc.nodes[outer].custom_states().is_empty());
 }
+
+#[test]
+fn adopting_no_sheets_restyles() {
+    let (mut doc, body) = document("");
+    let (root, div, sheet) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let div = el(&mut m, "div", &[]);
+        m.append_children(root, &[div]);
+        let sheet = m.create_sheet().unwrap();
+        m.replace_sheet(sheet, "div { color: rgb(0, 0, 255) }")
+            .unwrap();
+        m.set_adopted_sheets(SheetScope::ShadowRoot(root), &[sheet])
+            .unwrap();
+        (root, div, sheet)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, div), BLUE);
+    doc.mutate()
+        .set_adopted_sheets(SheetScope::ShadowRoot(root), &[])
+        .unwrap();
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, div), BLACK);
+    doc.mutate()
+        .set_adopted_sheets(SheetScope::ShadowRoot(root), &[sheet])
+        .unwrap();
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, div), BLUE);
+}
+
+#[test]
+fn nodes_leaving_the_flat_tree_lose_their_boxes() {
+    let (mut doc, body) = document("");
+    let (host, slot, fallback, light) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let light = el(&mut m, "p", &[("style", "height: 20px; margin: 0")]);
+        m.append_children(host, &[light]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let slot = el(&mut m, "slot", &[("name", "s")]);
+        let fallback = el(&mut m, "div", &[("style", "height: 11px")]);
+        m.append_children(slot, &[fallback]);
+        m.append_children(root, &[slot]);
+        (host, slot, fallback, light)
+    };
+    doc.resolve(0.0);
+    assert_eq!(doc.get_client_bounding_rect(fallback).unwrap().height, 11.0);
+    // The light child takes the slot: the fallback leaves the flat tree.
+    doc.mutate().set_attribute(light, attr("slot"), "s");
+    doc.resolve(0.0);
+    assert_eq!(doc.get_client_bounding_rect(light).unwrap().height, 20.0);
+    let gone = doc.get_client_bounding_rect(fallback);
+    assert!(
+        gone.is_none_or(|r| r.width == 0.0 && r.height == 0.0),
+        "{gone:?}"
+    );
+    // The light child is unassigned again.
+    doc.mutate().set_attribute(light, attr("slot"), "other");
+    doc.resolve(0.0);
+    let gone = doc.get_client_bounding_rect(light);
+    assert!(
+        gone.is_none_or(|r| r.width == 0.0 && r.height == 0.0),
+        "{gone:?}"
+    );
+    assert_eq!(doc.get_client_bounding_rect(fallback).unwrap().height, 11.0);
+    let _ = (host, slot);
+}
+
+#[test]
+fn document_id_lookup_never_returns_shadow_nodes() {
+    let (mut doc, body) = document("");
+    let (root, moved) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let moved = el(&mut m, "div", &[("id", "unique")]);
+        m.append_children(body, &[host, moved]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        (root, moved)
+    };
+    assert_eq!(doc.get_element_by_id("unique"), Some(moved));
+    // Moved from the document into the shadow tree while staying in the document.
+    doc.mutate().append_children(root, &[moved]);
+    assert_eq!(doc.get_element_by_id("unique"), None);
+    assert_eq!(doc.get_element_by_id_in(root, "unique"), Some(moved));
+    // And back.
+    doc.mutate().append_children(body, &[moved]);
+    assert_eq!(doc.get_element_by_id("unique"), Some(moved));
+}
+
+#[test]
+fn adopting_no_sheets_restyles_shared_roots() {
+    let (mut doc, body) = document("");
+    let (r1, r2, h1, d1, d2) = {
+        let mut m = doc.mutate();
+        let h1 = el(&mut m, "x-a", &[]);
+        let h2 = el(&mut m, "x-a", &[]);
+        m.append_children(body, &[h1, h2]);
+        let r1 = m.attach_shadow(h1, ShadowRootMode::Open).unwrap();
+        let r2 = m.attach_shadow(h2, ShadowRootMode::Open).unwrap();
+        let d1 = el(&mut m, "div", &[]);
+        let d2 = el(&mut m, "div", &[]);
+        m.append_children(r1, &[d1]);
+        m.append_children(r2, &[d2]);
+        let sheet = m.create_sheet().unwrap();
+        m.replace_sheet(
+            sheet,
+            ":host { color: rgb(0, 128, 0) } div { color: rgb(0, 0, 255) }",
+        )
+        .unwrap();
+        m.set_adopted_sheets(SheetScope::ShadowRoot(r1), &[sheet])
+            .unwrap();
+        m.set_adopted_sheets(SheetScope::ShadowRoot(r2), &[sheet])
+            .unwrap();
+        (r1, r2, h1, d1, d2)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, d1), BLUE);
+    assert_eq!(color(&doc, h1), GREEN);
+    doc.mutate()
+        .set_adopted_sheets(SheetScope::ShadowRoot(r1), &[])
+        .unwrap();
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, h1), BLACK);
+    assert_eq!(color(&doc, d1), BLACK);
+    assert_eq!(color(&doc, d2), BLUE);
+    doc.mutate()
+        .set_adopted_sheets(SheetScope::ShadowRoot(r2), &[])
+        .unwrap();
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, d2), BLACK);
+}
