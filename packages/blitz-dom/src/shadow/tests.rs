@@ -355,7 +355,7 @@ fn host_slotted_part_and_host_context_rules() {
     assert_eq!(color(&doc, inner_label), GREEN);
     let _ = outer_b;
 
-    // `:host-context(.dark)` (rewritten to `:host(.dark)`) matches on the host itself ...
+    // `:host-context(.dark)` matches on the host itself ...
     let plain_root = doc.shadow_root_of(plain_host).unwrap();
     let plain_div = doc.nodes[plain_root].children[1];
     assert_eq!(color(&doc, plain_div), "rgb(5, 5, 5)");
@@ -366,7 +366,7 @@ fn host_slotted_part_and_host_context_rules() {
     doc.mutate().set_attribute(plain_host, attr("class"), "x");
     doc.resolve(0.0);
     assert_eq!(color(&doc, plain_div), "rgb(5, 5, 5)");
-    // ... but not through a `.dark` ancestor (the documented limitation of the rewrite).
+    // ... and through a `.dark` ancestor in the document.
     let host_root = doc.shadow_root_of(host).unwrap();
     let extra = {
         let mut m = doc.mutate();
@@ -375,8 +375,15 @@ fn host_slotted_part_and_host_context_rules() {
         extra
     };
     doc.resolve(0.0);
+    assert_eq!(color(&doc, extra), BLUE);
+    // The hidden state is not an embedder-visible custom state.
+    assert!(doc.nodes[host].custom_states().is_empty());
+    doc.mutate().set_attribute(dark, attr("class"), "");
+    doc.resolve(0.0);
     assert_eq!(color(&doc, extra), "rgb(5, 5, 5)");
-    let _ = dark;
+    doc.mutate().set_attribute(dark, attr("class"), "dark");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, extra), BLUE);
 
     // Removing `exportparts` stops the outer rule.
     let inner_c = doc.nodes[doc.shadow_root_of(outer_b).unwrap()].children[0];
@@ -882,4 +889,54 @@ fn dropping_slots_or_slotted_nodes_leaves_no_freed_ids() {
     doc.focus_next_node();
     doc.resolve(0.0);
     let _ = host;
+}
+
+#[test]
+fn host_context_matches_across_shadow_boundaries() {
+    let (mut doc, body) = document("");
+    let css = ":host-context(.theme-dark) span { color: rgb(0, 0, 255) }";
+    let (outer, inner_host, span) = {
+        let mut m = doc.mutate();
+        let outer = el(&mut m, "x-outer", &[]);
+        m.append_children(body, &[outer]);
+        let outer_root = m.attach_shadow(outer, ShadowRootMode::Open).unwrap();
+        // The inner host sits in the outer host's shadow tree.
+        let wrapper = el(&mut m, "div", &[]);
+        let inner_host = el(&mut m, "x-inner", &[]);
+        m.append_children(wrapper, &[inner_host]);
+        m.append_children(outer_root, &[wrapper]);
+        let inner_root = m.attach_shadow(inner_host, ShadowRootMode::Open).unwrap();
+        let sheet = style(&mut m, css);
+        let span = el(&mut m, "span", &[]);
+        m.append_children(inner_root, &[sheet, span]);
+        (outer, inner_host, span)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, span), BLACK);
+    // An ancestor across the outer shadow boundary.
+    doc.mutate()
+        .set_attribute(outer, attr("class"), "theme-dark");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, span), BLUE);
+    doc.mutate().set_attribute(outer, attr("class"), "");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, span), BLACK);
+    // An ancestor in the document, above the outer host.
+    doc.mutate()
+        .set_attribute(body, attr("class"), "theme-dark");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, span), BLUE);
+    doc.mutate().clear_attribute(body, attr("class"));
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, span), BLACK);
+    // The host itself.
+    doc.mutate()
+        .set_attribute(inner_host, attr("class"), "theme-dark");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, span), BLUE);
+    // The embedder can neither see nor set the hidden state.
+    let hidden = doc.nodes[inner_host].host_context_states()[0].to_string();
+    assert!(!doc.has_custom_state(inner_host, &hidden));
+    doc.mutate().set_custom_state(outer, &hidden, true);
+    assert!(doc.nodes[outer].custom_states().is_empty());
 }

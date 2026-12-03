@@ -489,7 +489,8 @@ impl selectors::Element for BlitzNode<'_> {
 
     fn has_custom_state(&self, name: &<Self::Impl as selectors::SelectorImpl>::Identifier) -> bool {
         #[cfg(feature = "shadow-dom")]
-        return self.0.custom_states().contains(&name.0);
+        return self.0.custom_states().contains(&name.0)
+            || self.0.host_context_states().contains(&name.0);
         #[cfg(not(feature = "shadow-dom"))]
         {
             let _ = name;
@@ -850,7 +851,12 @@ impl<'a> TElement for BlitzNode<'a> {
         F: FnMut(&AtomIdent),
     {
         #[cfg(feature = "shadow-dom")]
-        for state in self.0.custom_states() {
+        for state in self
+            .0
+            .custom_states()
+            .iter()
+            .chain(self.0.host_context_states())
+        {
             callback(AtomIdent::cast(state));
         }
         #[cfg(not(feature = "shadow-dom"))]

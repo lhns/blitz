@@ -1,13 +1,57 @@
 //! `:host-context()` support by rewriting, since selectors 0.24 does not parse it and drops
 //! any rule that uses it.
 //!
-//! `:host-context(X)` becomes `:host(X)`: it matches when the host itself matches `X`, but
-//! not when only an ancestor does. Stylo can't express the ancestor case: `:host()` takes a
-//! compound selector (`:host(:is(X *))` loses its complex branch to forgiving parsing), and
-//! combinators left of `:host` never match, since the host has no parent in its shadow
-//! tree's context (`X :host`). Both were tried and matched nothing.
+//! Stylo can't express `:host-context(X)` itself: `:host()` takes a compound selector
+//! (`:host(:is(X *))` loses its complex branch to forgiving parsing), and combinators left of
+//! `:host` never match, since the host has no parent in its shadow tree's context.
+//!
+//! So `:host-context(X)` becomes `:host(:state(--eb-host-context-<hash of X>))`, and X goes
+//! into a process-wide registry. Before styling, the document sets that hidden state on each
+//! host where the host or a shadow-including ancestor matches X (see
+//! `BaseDocument::flush_host_context`). The hidden states are not part of the embedder's
+//! custom-state API.
+
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
 
 use cssparser::{ParseError, Parser, Token};
+use style::Atom;
+
+/// Prefix of the hidden custom states that stand for `:host-context()` arguments.
+pub(crate) const STATE_PREFIX: &str = "--eb-host-context-";
+
+/// `(hidden state, X)` for every distinct `:host-context(X)` seen; never shrinks.
+type Registry = Vec<(Atom, Box<str>)>;
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    REGISTRY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The number of registered `:host-context()` arguments.
+pub(crate) fn registry_len() -> usize {
+    REGISTRY.get().map_or(0, |_| registry().len())
+}
+
+/// The registered entries from index `from` on.
+pub(crate) fn registry_from(from: usize) -> Vec<(Atom, Box<str>)> {
+    registry().get(from..).map_or(Vec::new(), <[_]>::to_vec)
+}
+
+/// The hidden state standing for `:host-context(inner)`, registering it.
+fn state_for(inner: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    inner.hash(&mut hasher);
+    let name = format!("{STATE_PREFIX}{:016x}", hasher.finish());
+    let mut registry = registry();
+    if !registry.iter().any(|(state, _)| **state == name) {
+        registry.push((Atom::from(name.as_str()), inner.into()));
+    }
+    name
+}
 
 /// Rewrites every `:host-context(X)` in `css`. Returns None when there is none.
 pub(crate) fn rewrite_host_context(css: &str) -> Option<String> {
@@ -86,23 +130,43 @@ fn collect(input: &mut Parser<'_>, css: &str, edits: &mut Vec<(usize, usize, Str
 }
 
 fn replacement(inner: &str) -> String {
-    format!(":host({inner})")
+    format!(":host(:state({}))", state_for(inner))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_host_context;
+    use super::{STATE_PREFIX, registry_from, rewrite_host_context};
+
+    fn state_of(x: &str) -> String {
+        registry_from(0)
+            .into_iter()
+            .find(|(_, inner)| &**inner == x)
+            .map(|(state, _)| state.to_string())
+            .unwrap()
+    }
 
     #[test]
     fn rewrites_host_context_at_any_nesting() {
         assert_eq!(rewrite_host_context("p { color: red }"), None);
+        let out = rewrite_host_context(":host-context(.dark) p { color: red }").unwrap();
+        let dark = state_of(".dark");
+        assert!(dark.starts_with(STATE_PREFIX));
+        assert_eq!(out, format!(":host(:state({dark})) p {{ color: red }}"));
+        let out =
+            rewrite_host_context("@media screen { :HOST-CONTEXT( body.x ) { top: 0 } }").unwrap();
+        let body_x = state_of("body.x");
         assert_eq!(
-            rewrite_host_context(":host-context(.dark) p { color: red }").unwrap(),
-            ":host(.dark) p { color: red }"
+            out,
+            format!("@media screen {{ :host(:state({body_x})) {{ top: 0 }} }}")
         );
+        // The same argument maps to the same state.
+        rewrite_host_context(":host-context(.dark) a { color: red }").unwrap();
         assert_eq!(
-            rewrite_host_context("@media screen { :HOST-CONTEXT( body.x ) { top: 0 } }").unwrap(),
-            "@media screen { :host(body.x) { top: 0 } }"
+            registry_from(0)
+                .iter()
+                .filter(|(_, x)| &**x == ".dark")
+                .count(),
+            1
         );
         // Strings and comments are left alone.
         assert_eq!(

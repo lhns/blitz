@@ -627,6 +627,7 @@ impl BaseDocument {
             if data.styles.stylesheets.dirty() {
                 let _ = data.styles.flush(stylist, &guard);
                 prune = true;
+                self.shadow.host_context_dirty = true;
                 let host = nodes[root].parent.unwrap();
                 nodes[host].set_restyle_hint(RestyleHint::restyle_subtree());
             }

@@ -24,9 +24,11 @@ mod tests;
 
 use blitz_traits::node_id::NodeId;
 use markup5ever::{LocalName, QualName, local_name, ns};
+use selectors::SelectorList;
 use style::Atom;
 use style::author_styles::AuthorStyles;
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::selector_parser::SelectorImpl;
 use style::stylesheets::DocumentStyleSheet;
 use style_dom::ElementState;
 use thin_vec::ThinVec;
@@ -87,6 +89,8 @@ pub struct ShadowData {
     pub(crate) assigned_slot: Option<NodeId>,
     /// The element's custom states (`:state()`).
     pub(crate) custom_states: ThinVec<Atom>,
+    /// On a host: the hidden states of the `:host-context()` arguments it matches.
+    pub(crate) host_context_states: ThinVec<Atom>,
     /// On a shadow root: its mode and scoped styles.
     pub(crate) root: Option<Box<ShadowRootData>>,
     /// On a slot with assigned nodes, during a style pass: those nodes for Stylo's
@@ -113,6 +117,10 @@ pub(crate) struct ShadowRootData {
 pub(crate) struct ShadowDocState {
     /// Live shadow roots.
     pub(crate) roots: Vec<NodeId>,
+    /// Something `:host-context()` matching may depend on changed since the last flush.
+    pub(crate) host_context_dirty: bool,
+    /// The registered `:host-context()` arguments, parsed (None if they don't parse).
+    pub(crate) host_context_selectors: Vec<(Atom, Option<SelectorList<SelectorImpl>>)>,
     /// Hosts whose slot assignment must be recomputed before styling.
     pub(crate) dirty_hosts: Vec<NodeId>,
     /// Shadow roots whose sheet list changed.
@@ -171,7 +179,14 @@ impl Node {
         None
     }
 
-    /// The custom states of this element.
+    /// The hidden `:host-context()` states of this host (matched by Stylo only).
+    pub(crate) fn host_context_states(&self) -> &[Atom] {
+        self.shadow
+            .as_ref()
+            .map_or(&[][..], |s| s.host_context_states.as_slice())
+    }
+
+    /// The custom states of this element (set by the embedder).
     pub fn custom_states(&self) -> &[Atom] {
         self.shadow
             .as_ref()
@@ -360,6 +375,7 @@ impl DocumentMutator<'_> {
         }
         self.doc.nodes.add_shadow_root();
         self.doc.shadow.roots.push(root);
+        self.doc.mark_host_context_dirty();
         self.doc.nodes[host].shadow_mut().shadow_root = Some(root);
 
         // The host now renders its shadow tree: rebuild its boxes and restyle its light
@@ -395,7 +411,8 @@ impl DocumentMutator<'_> {
 
     /// Adds or removes the custom state `name` (`:state(name)`).
     pub fn set_custom_state(&mut self, node: NodeId, name: &str, on: bool) {
-        if !self.doc.nodes[node].is_element() {
+        // Names with the reserved prefix belong to `:host-context()`.
+        if !self.doc.nodes[node].is_element() || name.starts_with(host_context::STATE_PREFIX) {
             return;
         }
         let has = self.doc.has_custom_state(node, name);
@@ -433,6 +450,8 @@ impl DocumentMutator<'_> {
     }
 
     pub(crate) fn note_mutation(&mut self, in_document: bool) {
+        // `:defined`/`:state()` may appear in `:host-context()` arguments.
+        self.doc.mark_host_context_dirty();
         if in_document {
             self.set_mutations_occurred();
         }
@@ -457,6 +476,7 @@ impl BaseDocument {
         if !self.has_shadow_roots() {
             return;
         }
+        self.mark_host_context_dirty();
         let parent_node = &self.nodes[parent];
         let is_host = parent_node.shadow_root_id().is_some();
         let root = if parent_node.flags.is_shadow_root() {
@@ -481,6 +501,7 @@ impl BaseDocument {
         if !self.has_shadow_roots() {
             return;
         }
+        self.mark_host_context_dirty();
         let parent_node = &self.nodes[parent];
         let is_host = parent_node.shadow_root_id().is_some();
         let root = if parent_node.flags.is_shadow_root() {
@@ -517,6 +538,7 @@ impl BaseDocument {
         if !self.has_shadow_roots() {
             return;
         }
+        self.mark_host_context_dirty();
         if *attr == local_name!("slot") {
             if let Some(parent) = self.nodes[node].parent {
                 if self.nodes[parent].shadow_root_id().is_some() {
@@ -536,6 +558,82 @@ impl BaseDocument {
     pub fn flush_shadow_state(&mut self) {
         self.flush_slot_assignment();
         self.flush_shadow_styles();
+        self.flush_host_context();
+    }
+
+    /// Sets each host's hidden `:host-context()` states: a state is on when the host or a
+    /// shadow-including ancestor matches its argument. Runs only when some sheet used
+    /// `:host-context()` and the tree, an attribute or a state changed since the last run.
+    fn flush_host_context(&mut self) {
+        let registered = host_context::registry_len();
+        if registered == 0 || self.shadow.roots.is_empty() {
+            return;
+        }
+        let known = self.shadow.host_context_selectors.len();
+        if registered > known {
+            for (state, inner) in host_context::registry_from(known) {
+                let selector = self.try_parse_selector_list(&inner).ok();
+                self.shadow.host_context_selectors.push((state, selector));
+            }
+            self.shadow.host_context_dirty = true;
+        }
+        if !std::mem::take(&mut self.shadow.host_context_dirty) {
+            return;
+        }
+        let mut changed = Vec::new();
+        for &root in &self.shadow.roots {
+            let Some(host) = self.nodes.get(root).and_then(|n| n.parent) else {
+                continue;
+            };
+            let states: ThinVec<Atom> = self
+                .shadow
+                .host_context_selectors
+                .iter()
+                .filter(|(_, selector)| {
+                    selector
+                        .as_ref()
+                        .is_some_and(|s| self.host_or_ancestor_matches(host, s))
+                })
+                .map(|(state, _)| state.clone())
+                .collect();
+            let current = self.nodes[host]
+                .shadow
+                .as_ref()
+                .map_or(&[][..], |s| &s.host_context_states[..]);
+            if current != &states[..] {
+                changed.push((host, states));
+            }
+        }
+        for (host, states) in changed {
+            let node = &mut self.nodes[host];
+            node.shadow_mut().host_context_states = states;
+            node.set_restyle_hint(RestyleHint::restyle_subtree());
+        }
+    }
+
+    /// Whether `host` or one of its shadow-including ancestors matches `selector`.
+    fn host_or_ancestor_matches(
+        &self,
+        host: NodeId,
+        selector: &SelectorList<SelectorImpl>,
+    ) -> bool {
+        let mut current = Some(host);
+        while let Some(id) = current {
+            let node = &self.nodes[id];
+            if node.is_element()
+                && !node.flags.is_shadow_root()
+                && node.matches_selector_raw(selector)
+            {
+                return true;
+            }
+            current = node.parent;
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn mark_host_context_dirty(&mut self) {
+        self.shadow.host_context_dirty = true;
     }
 
     /// Fills (`on`) or empties the slots' `slotted_cache` around a style traversal.
