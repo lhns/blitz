@@ -1,5 +1,5 @@
 use blitz_traits::node_id::NodeId;
-#[cfg(feature = "svg")]
+#[cfg(any(feature = "svg", feature = "svg-path"))]
 use markup5ever::local_name;
 use stylo_taffy::CopyStyleGetters;
 
@@ -121,7 +121,8 @@ impl BaseDocument {
         // An inline `<svg>` is rendered from a snapshot of its subtree (with
         // `currentColor` resolved) taken during box construction, so it must be
         // rebuilt whenever the style of the `<svg>` or any descendant changes.
-        #[cfg(feature = "svg")]
+        // `svg-path` reads its paths during construction too.
+        #[cfg(any(feature = "svg", feature = "svg-path"))]
         if !damage.is_empty()
             && self.nodes[node_id]
                 .data

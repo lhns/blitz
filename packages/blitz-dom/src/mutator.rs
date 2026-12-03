@@ -1310,6 +1310,8 @@ impl<'doc> DocumentMutator<'doc> {
                     .eager_op_queue
                     .push(SpecialOp::UnloadStylesheet(node_id)),
                 SpecialElementData::Image(_) => {}
+                #[cfg(feature = "svg-path")]
+                SpecialElementData::SvgPath(_) => {}
                 SpecialElementData::Canvas(_) => {
                     self.recompute_is_animating = true;
                 }

@@ -748,6 +748,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 cx.draw_image(scene);
                                 #[cfg(feature = "svg")]
                                 cx.draw_svg(scene);
+                                #[cfg(feature = "svg-path")]
+                                cx.draw_svg_path(scene);
                                 #[cfg(feature = "custom-widget")]
                                 cx.draw_custom_widget(scene);
                                 cx.draw_sub_document(scene);
@@ -1312,6 +1314,42 @@ impl ElementCx<'_, '_> {
                     clip_rect,
                 );
             }
+        }
+    }
+
+    /// A path-only inline `<svg>`: one fill per path in the viewBox-to-content-box transform,
+    /// with `currentColor` resolved against the path's CSS `color`.
+    #[cfg(feature = "svg-path")]
+    fn draw_svg_path(&self, scene: &mut impl PaintScene) {
+        let Some(svg) = self.element.svg_path_data() else {
+            return;
+        };
+        let transform =
+            self.transform * svg.viewport_transform(self.frame.content_box(), self.scale);
+        for path in &svg.paths {
+            let current = match self.context.dom.get_node(path.node_id) {
+                Some(node) => node.primary_styles().map(|style| style.clone_color()),
+                None => None,
+            }
+            .unwrap_or_else(|| self.style.clone_color());
+            let color = path
+                .fill
+                .resolve_to_absolute(&current)
+                .as_srgb_color()
+                .multiply_alpha(path.alpha);
+            let rule = if path.even_odd {
+                Fill::EvenOdd
+            } else {
+                Fill::NonZero
+            };
+            scene.fill(
+                rule,
+                transform,
+                color,
+                None,
+                &path.path,
+                AntiAliasing::Enabled,
+            );
         }
     }
 

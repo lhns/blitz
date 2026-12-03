@@ -22,6 +22,9 @@ default = [
 custom-widget = ["dep:anyrender", "accessibility"]
 tracing = ["dep:tracing"]
 svg = ["dep:usvg", "dep:svgtypes", "dep:png"]
+# Inline `<svg>` icons made only of `<path>` and `<g>`, filled without usvg (node/svg_path.rs).
+# `svg` takes precedence when both are on.
+svg-path = []
 # WOFF decoding (using the "wuff" crate which is pure Rust)
 woff = ["dep:wuff"]
 accessibility = ["accesskit"]
