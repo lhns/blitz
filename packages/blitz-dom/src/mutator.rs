@@ -272,10 +272,12 @@ impl DocumentMutator<'_> {
             // Without this, the traversal may skip nodes with pending damage.
             node.mark_ancestors_dirty();
             let parent_id = node.parent;
+            // The parent the text is laid out in: its slot when it is slotted.
+            let layout_parent_id = node.flat_parent_id();
 
             // Also insert damage on the parent element, since text content changes
             // affect the parent's layout (text may wrap differently, change size, etc.)
-            if let Some(parent_id) = parent_id {
+            if let Some(parent_id) = layout_parent_id {
                 self.doc.insert_damage_box_owner(parent_id, ALL_DAMAGE);
             }
 
@@ -292,7 +294,7 @@ impl DocumentMutator<'_> {
         let node = &mut self.doc.nodes[node_id];
         node.insert_damage(ALL_DAMAGE);
         node.mark_ancestors_dirty();
-        let parent_id = node.parent;
+        let parent_id = node.flat_parent_id();
         match node.text_data_mut() {
             Some(data) => {
                 data.content += text;

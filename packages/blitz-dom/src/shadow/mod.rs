@@ -564,6 +564,7 @@ impl BaseDocument {
         let mut assignment: Vec<(NodeId, ThinVec<NodeId>)> =
             slots.iter().map(|(id, _)| (*id, ThinVec::new())).collect();
         let light = std::mem::take(&mut self.nodes[host].children);
+        let mut unflattened = Vec::new();
         for &child in light.iter() {
             let node = &self.nodes[child];
             let wanted = match &node.data {
@@ -584,6 +585,9 @@ impl BaseDocument {
                 // Its flat-tree parent changed: restyle and rebuild it.
                 node.set_restyle_hint(RestyleHint::restyle_subtree());
                 node.insert_damage(ALL_DAMAGE);
+            }
+            if new_slot.is_none() {
+                unflattened.push(child);
             }
         }
         self.nodes[host].children = light;
@@ -614,6 +618,10 @@ impl BaseDocument {
                 .shadow
                 .as_ref()
                 .map_or(&[][..], |s| &s.assigned_nodes[..]);
+            if current.is_empty() && !nodes.is_empty() {
+                // The slot's fallback content leaves the flat tree.
+                unflattened.extend(node.children.iter().copied());
+            }
             if current != &nodes[..] {
                 let old = std::mem::replace(&mut node.shadow_mut().assigned_nodes, nodes);
                 self.unassign_stale(slot, &old);
@@ -635,6 +643,29 @@ impl BaseDocument {
         if changed {
             self.nodes[host].insert_damage(ALL_DAMAGE);
         }
+        for id in unflattened {
+            self.drop_styles_of_subtree(id);
+        }
+    }
+
+    /// Drops the styles of a subtree that left the flat tree (an unassigned light child, a
+    /// slot's fallback content), as Stylo expects of nodes it no longer traverses. It is
+    /// styled afresh if it comes back.
+    fn drop_styles_of_subtree(&mut self, id: NodeId) {
+        self.iter_subtree_with_shadow_mut(id, false, |id, doc, _| {
+            let node = &mut doc.nodes[id];
+            if node.has_snapshot() {
+                let opaque = node.opaque();
+                doc.snapshots.remove(&opaque);
+                node.set_has_snapshot(false);
+            }
+            if let Some(data) = node.try_stylo_element_data() {
+                if data.has_data() {
+                    // SAFETY: no style traversal is running.
+                    unsafe { data.clear() };
+                }
+            }
+        });
     }
 
     /// Nodes that were assigned to `slot` and still point at it but no longer belong to

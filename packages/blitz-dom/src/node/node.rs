@@ -604,7 +604,7 @@ impl Node {
             return false;
         }
         let white_space_collapse = self
-            .parent
+            .flat_parent_id()
             .and_then(|parent_id| self.with(parent_id).primary_styles())
             .map(|style| style.clone_white_space_collapse());
         match white_space_collapse {
@@ -1089,12 +1089,14 @@ impl Node {
             if parent.flags.is_shadow_root() {
                 return parent.parent;
             }
-            if parent
-                .shadow
-                .as_ref()
-                .is_some_and(|s| s.shadow_root.is_some())
-            {
-                return self.shadow.as_ref().and_then(|s| s.assigned_slot);
+            if let Some(shadow) = &parent.shadow {
+                if shadow.shadow_root.is_some() {
+                    return self.shadow.as_ref().and_then(|s| s.assigned_slot);
+                }
+                // Fallback content of a slot with assigned nodes is not in the flat tree.
+                if !shadow.assigned_nodes.is_empty() {
+                    return None;
+                }
             }
         }
         self.parent
@@ -1942,7 +1944,7 @@ impl Node {
                 if id == inline_root_id {
                     return false;
                 }
-                match self.with(id).parent {
+                match self.with(id).flat_parent_id() {
                     Some(parent) => id = parent,
                     None => return false,
                 }

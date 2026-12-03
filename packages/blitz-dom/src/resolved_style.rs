@@ -709,14 +709,16 @@ impl BaseDocument {
     /// that generates a box (skipping `display: contents` ancestors) is a flex
     /// or grid container.
     fn is_flex_or_grid_item(&self, node_id: NodeId) -> bool {
-        let mut parent_id = self.get_node(node_id).and_then(|node| node.parent);
+        let mut parent_id = self
+            .get_node(node_id)
+            .and_then(|node| node.flat_parent_id());
         while let Some(parent) = parent_id.and_then(|id| self.get_node(id)) {
             let Some(parent_styles) = parent.primary_styles() else {
                 return false;
             };
             let display = parent_styles.clone_display();
             if display.is_contents() {
-                parent_id = parent.parent;
+                parent_id = parent.flat_parent_id();
                 continue;
             }
             return matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid);

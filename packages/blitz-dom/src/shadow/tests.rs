@@ -680,3 +680,128 @@ fn hovering_shadow_content_hovers_the_host() {
     doc.resolve(0.0);
     assert_eq!(color(&doc, host), BLUE);
 }
+
+#[test]
+fn invalidation_reaches_slotted_content_and_skips_unassigned() {
+    let (mut doc, body) = document(".on p { color: rgb(0, 0, 255) }");
+    let (host, assigned, unassigned) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let assigned = el(&mut m, "p", &[]);
+        let unassigned = el(&mut m, "p", &[("slot", "none")]);
+        m.append_children(host, &[assigned, unassigned]);
+        m.append_children(body, &[host]);
+        (host, assigned, unassigned)
+    };
+    // Styled as light content first, then the host gets a shadow tree.
+    doc.resolve(0.0);
+    {
+        let mut m = doc.mutate();
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let wrapper = el(&mut m, "div", &[]);
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(wrapper, &[slot]);
+        m.append_children(root, &[wrapper]);
+    }
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, assigned), BLACK);
+    // An unassigned node is not in the flat tree: its styles are dropped.
+    assert!(doc.nodes[unassigned].primary_styles().is_none());
+    doc.mutate().set_attribute(body, attr("class"), "on");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, assigned), BLUE);
+    doc.mutate().set_attribute(body, attr("class"), "");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, assigned), BLACK);
+    // Assigning it later styles it.
+    doc.mutate().clear_attribute(unassigned, attr("slot"));
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, unassigned), BLACK);
+}
+
+#[test]
+fn slotted_text_changes_relayout_their_slot() {
+    let (mut doc, body) = document("");
+    let (wrapper, text) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let text = m.create_text_node("x");
+        m.append_children(host, &[text]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let wrapper = el(&mut m, "span", &[("style", "display: inline-block")]);
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(wrapper, &[slot]);
+        m.append_children(root, &[wrapper]);
+        (wrapper, text)
+    };
+    doc.resolve(0.0);
+    let narrow = doc.get_client_bounding_rect(wrapper).unwrap().width;
+    assert!(narrow > 0.0);
+    doc.mutate().set_node_text(text, "xxxxxxxxxxxxxxxx");
+    doc.resolve(0.0);
+    let wide = doc.get_client_bounding_rect(wrapper).unwrap().width;
+    assert!(wide > narrow * 4.0, "{narrow} -> {wide}");
+}
+
+#[test]
+fn attribute_changes_inside_shadow_trees_restyle() {
+    let (mut doc, body) = document("x-a::part(p) { color: rgb(0, 128, 0) }");
+    let (inner, other) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "x-a", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let sheet = style(
+            &mut m,
+            ".on { color: rgb(0, 0, 255) } .on + span { color: rgb(255, 0, 0) }",
+        );
+        let inner = el(&mut m, "div", &[]);
+        let other = el(&mut m, "span", &[]);
+        m.append_children(root, &[sheet, inner, other]);
+        (inner, other)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, inner), BLACK);
+    doc.mutate().set_attribute(inner, attr("class"), "on");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, inner), BLUE);
+    assert_eq!(color(&doc, other), RED);
+    doc.mutate().clear_attribute(inner, attr("class"));
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, inner), BLACK);
+    assert_eq!(color(&doc, other), BLACK);
+    // `part` set and removed later.
+    doc.mutate().set_attribute(other, attr("part"), "p");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, other), GREEN);
+    doc.mutate().clear_attribute(other, attr("part"));
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, other), BLACK);
+}
+
+#[test]
+fn document_adopted_sheets_cascade_after_its_own_sheets() {
+    let (mut doc, body) = document("");
+    let div = {
+        let mut m = doc.mutate();
+        let div = el(&mut m, "div", &[]);
+        m.append_children(body, &[div]);
+        let sheet = m.create_sheet().unwrap();
+        m.replace_sheet(sheet, "div { color: rgb(0, 128, 0) }")
+            .unwrap();
+        m.set_adopted_sheets(SheetScope::Document, &[sheet])
+            .unwrap();
+        div
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, div), GREEN);
+    // A `<style>` added after adoption still cascades before the adopted sheet.
+    {
+        let mut m = doc.mutate();
+        let later = style(&mut m, "div { color: rgb(0, 0, 255) }");
+        m.append_children(body, &[later]);
+    }
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, div), GREEN);
+}

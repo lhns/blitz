@@ -196,7 +196,7 @@ fn touch_action_pan_axes(doc: &BaseDocument, node_id: NodeId) -> (bool, bool) {
                 break;
             }
         }
-        current = node.parent;
+        current = node.flat_parent_id();
     }
 
     (allow_x, allow_y)
@@ -231,7 +231,7 @@ pub(crate) fn handle_pointermove(
                             if user_select == UserSelect::None {
                                 // Do nothing. Continue with rest of function
                             } else if user_select == UserSelect::Auto {
-                                if let Some(parent) = node.parent {
+                                if let Some(parent) = node.flat_parent_id() {
                                     let node = &doc.nodes[parent];
                                     if let Some(style) = node.primary_styles() {
                                         let user_select = style.clone_user_select();
@@ -624,7 +624,7 @@ pub(crate) fn handle_click(doc: &mut BaseDocument, target: NodeId, event: &Blitz
             };
 
             let Some(el) = maybe_element else {
-                maybe_node_id = doc.nodes[node_id].parent;
+                maybe_node_id = doc.nodes[node_id].flat_parent_id();
                 continue;
             };
 
@@ -775,8 +775,8 @@ pub(crate) fn handle_click(doc: &mut BaseDocument, target: NodeId, event: &Blitz
                 _ => {}
             }
 
-            // No match. Recurse up to parent.
-            maybe_node_id = doc.nodes[node_id].parent;
+            // No match. Recurse up to parent (in the flat tree).
+            maybe_node_id = doc.nodes[node_id].flat_parent_id();
         }
 
         // Didn't match anything

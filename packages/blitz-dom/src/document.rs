@@ -1967,7 +1967,7 @@ impl BaseDocument {
             if node.is_element() {
                 return Some(node_id);
             }
-            node_id = node.parent?;
+            node_id = node.flat_parent_id()?;
         }
     }
 
@@ -1985,7 +1985,7 @@ impl BaseDocument {
             element_ids.push(node_id);
             current = self
                 .get_node(node_id)
-                .and_then(|node| node.parent)
+                .and_then(|node| node.flat_parent_id())
                 .filter(|parent_id| {
                     self.get_node(*parent_id)
                         .is_some_and(|node| node.is_element())
@@ -2759,7 +2759,7 @@ impl BaseDocument {
                 return Some(CursorIcon::Pointer);
             }
 
-            maybe_node = node.parent.map(|node_id| node.with(node_id));
+            maybe_node = node.flat_parent_id().map(|node_id| node.with(node_id));
         }
 
         // Return text cursor for text nodes
