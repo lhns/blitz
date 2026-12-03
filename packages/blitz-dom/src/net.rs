@@ -143,6 +143,9 @@ pub struct StylesheetHandler {
     pub guard: SharedRwLock,
     pub net_provider: Arc<dyn NetProvider>,
     pub abort_signal: Option<AbortSignal>,
+    /// The document's `:host-context()` registry, which the rewrite registers with.
+    #[cfg(feature = "shadow-dom")]
+    pub(crate) host_context: Arc<crate::shadow::HostContextRegistry>,
 }
 
 impl NetHandler for ResourceHandler<StylesheetHandler> {
@@ -167,6 +170,8 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
             self.data.source_url.clone(),
             &self.data.guard,
             Some(&loader),
+            #[cfg(feature = "shadow-dom")]
+            &self.data.host_context,
         );
 
         self.respond(
@@ -182,6 +187,7 @@ fn parse_linked_stylesheet(
     url: Url,
     guard: &SharedRwLock,
     loader: Option<&dyn ServoStylesheetLoader>,
+    #[cfg(feature = "shadow-dom")] host_context: &crate::shadow::HostContextRegistry,
 ) -> Stylesheet {
     // Stylo drops rules using `:host-context()`, so rewrite it first.
     #[cfg(feature = "shadow-dom")]
@@ -190,7 +196,7 @@ fn parse_linked_stylesheet(
         .any(|w| w.eq_ignore_ascii_case(b"host-context"))
     {
         let css = String::from_utf8_lossy(bytes);
-        if let Some(css) = crate::shadow::rewrite_host_context(&css) {
+        if let Some(css) = crate::shadow::rewrite_host_context(&css, host_context) {
             return Stylesheet::from_str(
                 &css,
                 url.into(),
@@ -720,6 +726,7 @@ mod tests {
             url,
             &guard,
             None,
+            &Default::default(),
         );
         let read = guard.read();
         assert_eq!(sheet.contents(&read).rules(&read).len(), 2);

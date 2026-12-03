@@ -22,6 +22,8 @@ mod styles;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+
 use blitz_traits::node_id::NodeId;
 use markup5ever::{LocalName, QualName, local_name, ns};
 use selectors::SelectorList;
@@ -37,9 +39,14 @@ use crate::layout::damage::ALL_DAMAGE;
 use crate::node::{NodeData, NodeFlags};
 use crate::{BaseDocument, DocumentMutator, ElementData, Node};
 
+pub use host_context::HostContextRegistry;
 pub(crate) use host_context::rewrite_host_context;
 pub(crate) use styles::ShadowSheets;
-pub use styles::{SheetId, SheetScope};
+pub use styles::{CascadeStats, MAX_ADOPTED_SHEETS, SheetId, SheetScope};
+
+/// The most slots `take_slot_changes` holds between two calls; later changes are not
+/// recorded (an embedder without a `slotchange` listener never takes them).
+pub(crate) const MAX_SLOT_CHANGES: usize = 1024;
 
 /// The `mode` of a shadow root. Recorded and readable; enforcing `closed` is the embedder's job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +117,8 @@ pub(crate) struct ShadowRootData {
     pub(crate) adopted: Vec<SheetId>,
     /// Slots that had assigned nodes after the last assignment, to clear the ones that left.
     pub(crate) assigned_slots: Vec<NodeId>,
+    /// The sheet list its cascade data was last built for (see `styles::CascadeEntry`).
+    pub(crate) cascade_key: Option<Box<[usize]>>,
 }
 
 /// Document-level shadow state.
@@ -119,14 +128,21 @@ pub(crate) struct ShadowDocState {
     pub(crate) roots: Vec<NodeId>,
     /// Something `:host-context()` matching may depend on changed since the last flush.
     pub(crate) host_context_dirty: bool,
+    /// The `:host-context()` arguments this document's sheets used (shared with its
+    /// stylesheet loads, which rewrite off the document).
+    pub(crate) host_context: std::sync::Arc<HostContextRegistry>,
     /// The registered `:host-context()` arguments, parsed (None if they don't parse).
     pub(crate) host_context_selectors: Vec<(Atom, Option<SelectorList<SelectorImpl>>)>,
-    /// Hosts whose slot assignment must be recomputed before styling.
+    /// Hosts whose slot assignment must be recomputed before styling, in the order they were
+    /// marked (an ordered set: the list and its members).
     pub(crate) dirty_hosts: Vec<NodeId>,
+    pub(crate) dirty_host_set: HashSet<NodeId>,
     /// Shadow roots whose sheet list changed.
     pub(crate) dirty_roots: Vec<NodeId>,
-    /// Slots whose assigned nodes changed since the last `take_slot_changes`.
+    /// Slots whose assigned nodes changed since the last `take_slot_changes`, in order, at
+    /// most [`MAX_SLOT_CHANGES`] (an ordered set: the list and its members). Freed slots leave.
     pub(crate) slot_changes: Vec<NodeId>,
+    pub(crate) slot_change_set: HashSet<NodeId>,
     /// Constructed sheets, adoption and `<style>` interning.
     pub(crate) sheets: ShadowSheets,
 }
@@ -300,8 +316,15 @@ impl BaseDocument {
         }
     }
 
+    /// Heap the document's `:host-context()` registry holds (an estimate, for the embedder's
+    /// ledger; bounded by `host_context::MAX_ARGS` and `MAX_ARG_LEN`).
+    pub fn host_context_bytes(&self) -> usize {
+        self.shadow.host_context.bytes()
+    }
+
     /// Slots whose assigned nodes changed since the last call (for `slotchange`).
     pub fn take_slot_changes(&mut self) -> Vec<NodeId> {
+        self.shadow.slot_change_set.clear();
         std::mem::take(&mut self.shadow.slot_changes)
     }
 
@@ -371,6 +394,7 @@ impl DocumentMutator<'_> {
                 tree_sheets: Vec::new(),
                 adopted: Vec::new(),
                 assigned_slots: Vec::new(),
+                cascade_key: None,
             }));
         }
         self.doc.nodes.add_shadow_root();
@@ -380,7 +404,7 @@ impl DocumentMutator<'_> {
 
         // The host now renders its shadow tree: rebuild its boxes and restyle its light
         // children, whose flat-tree parent changed.
-        self.doc.shadow.dirty_hosts.push(host);
+        self.doc.mark_host_dirty(host);
         let host_node = &mut self.doc.nodes[host];
         host_node.insert_damage(ALL_DAMAGE);
         host_node.set_restyle_hint(RestyleHint::restyle_subtree());
@@ -466,7 +490,7 @@ impl BaseDocument {
     }
 
     fn mark_host_dirty(&mut self, host: NodeId) {
-        if !self.shadow.dirty_hosts.contains(&host) {
+        if self.shadow.dirty_host_set.insert(host) {
             self.shadow.dirty_hosts.push(host);
         }
     }
@@ -565,13 +589,13 @@ impl BaseDocument {
     /// shadow-including ancestor matches its argument. Runs only when some sheet used
     /// `:host-context()` and the tree, an attribute or a state changed since the last run.
     fn flush_host_context(&mut self) {
-        let registered = host_context::registry_len();
+        let registered = self.shadow.host_context.len();
         if registered == 0 || self.shadow.roots.is_empty() {
             return;
         }
         let known = self.shadow.host_context_selectors.len();
         if registered > known {
-            for (state, inner) in host_context::registry_from(known) {
+            for (state, inner) in self.shadow.host_context.entries_from(known) {
                 let selector = self.try_parse_selector_list(&inner).ok();
                 self.shadow.host_context_selectors.push((state, selector));
             }
@@ -670,7 +694,11 @@ impl BaseDocument {
 
     /// Recomputes the slot assignment of every dirty host (before styling).
     pub(crate) fn flush_slot_assignment(&mut self) {
-        while let Some(host) = self.shadow.dirty_hosts.pop() {
+        if self.shadow.dirty_hosts.is_empty() {
+            return;
+        }
+        self.shadow.dirty_host_set.clear();
+        for host in std::mem::take(&mut self.shadow.dirty_hosts) {
             if self
                 .get_node(host)
                 .is_some_and(|n| n.shadow_root_id().is_some())
@@ -729,11 +757,25 @@ impl BaseDocument {
         }
         self.nodes[host].children = light;
 
-        // Clear slots that had nodes but are no longer slots of this tree.
+        // Clear slots that had nodes but are no longer slots of this tree, unless another
+        // tree's host already assigned them its own children (a slot moved between two roots
+        // before a flush, whose new host was flushed first).
         let previous =
             std::mem::take(&mut self.nodes[root].root_data_mut().unwrap().assigned_slots);
         for old in previous {
             if assignment.iter().any(|(id, _)| *id == old) {
+                continue;
+            }
+            let ours = self
+                .nodes
+                .get(old)
+                .and_then(|n| n.shadow.as_ref())
+                .is_some_and(|s| {
+                    s.assigned_nodes
+                        .iter()
+                        .any(|&id| self.nodes.get(id).is_some_and(|n| n.parent == Some(host)))
+                });
+            if !ours {
                 continue;
             }
             if let Some(node) = self.nodes.get_mut(old) {
@@ -847,8 +889,9 @@ impl BaseDocument {
     }
 
     fn record_slot_change(&mut self, slot: NodeId) {
-        if !self.shadow.slot_changes.contains(&slot) {
-            self.shadow.slot_changes.push(slot);
+        let shadow = &mut self.shadow;
+        if shadow.slot_changes.len() < MAX_SLOT_CHANGES && shadow.slot_change_set.insert(slot) {
+            shadow.slot_changes.push(slot);
         }
     }
 
@@ -864,6 +907,12 @@ impl BaseDocument {
         let Some(shadow) = node.shadow.take() else {
             return;
         };
+        if self.shadow.slot_change_set.remove(&node_id) {
+            self.shadow.slot_changes.retain(|&s| s != node_id);
+        }
+        if self.shadow.dirty_host_set.remove(&node_id) {
+            self.shadow.dirty_hosts.retain(|&h| h != node_id);
+        }
         // Leave the slot it was assigned to, and unassign the nodes of a slot.
         if let Some(slot) = shadow.assigned_slot {
             if let Some(slot_shadow) = self.nodes.get_mut(slot).and_then(|n| n.shadow.as_mut()) {

@@ -24,7 +24,10 @@ impl BaseDocument {
                 .get(id)?
                 .iter()
                 .copied()
-                .filter(|node| self.nodes[*node].containing_shadow_root_id().is_none())
+                .filter(|node| {
+                    self.get_node(*node)
+                        .is_some_and(|n| n.containing_shadow_root_id().is_none())
+                })
                 .collect();
             return match in_document.as_slice() {
                 [] => None,
@@ -46,7 +49,9 @@ impl BaseDocument {
             if candidates.contains(&node_id) {
                 return Some(node_id);
             }
-            stack.extend(self.nodes[node_id].children.iter().rev().copied());
+            if let Some(node) = self.get_node(node_id) {
+                stack.extend(node.children.iter().rev().copied());
+            }
         }
         None
     }

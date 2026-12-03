@@ -1361,9 +1361,8 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn process_removed_subtree(&mut self, node_id: NodeId) {
-        let in_shadow = self.in_shadow_tree(node_id);
         self.doc
-            .iter_subtree_with_shadow_mut(node_id, in_shadow, |node_id, doc, in_shadow| {
+            .iter_subtree_with_shadow_mut(node_id, false, |node_id, doc, _| {
                 doc.reset_node_scroll_state(node_id);
                 doc.nodes[node_id]
                     .flags
@@ -1392,11 +1391,11 @@ impl<'doc> DocumentMutator<'doc> {
                     node.set_has_snapshot(false);
                 }
 
-                // If the node has an "id" attribute remove it from the ID map.
-                if !in_shadow {
-                    if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
-                        doc.remove_from_id_map(&id_attr, node_id);
-                    }
+                // If the node has an "id" attribute remove it from the ID map. Always: the
+                // subtree may have left the document into a detached shadow tree, so where it
+                // is now says nothing about where it was (a missing entry is a no-op).
+                if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
+                    doc.remove_from_id_map(&id_attr, node_id);
                 }
 
                 let node = &mut doc.nodes[node_id];
@@ -1496,6 +1495,8 @@ impl<'doc> DocumentMutator<'doc> {
                 guard: self.doc.guard.clone(),
                 net_provider: self.doc.net_provider.clone(),
                 abort_signal: self.doc.abort_signal.clone(),
+                #[cfg(feature = "shadow-dom")]
+                host_context: self.doc.shadow.host_context.clone(),
             },
         );
 

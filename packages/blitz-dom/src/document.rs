@@ -1454,6 +1454,8 @@ impl BaseDocument {
                                     guard: self.guard.clone(),
                                     net_provider: self.net_provider.clone(),
                                     abort_signal: self.abort_signal.clone(),
+                                    #[cfg(feature = "shadow-dom")]
+                                    host_context: self.shadow.host_context.clone(),
                                 },
                             ),
                         );
@@ -1517,7 +1519,7 @@ impl BaseDocument {
         let css = css.as_ref();
         // Stylo drops rules using `:host-context()`, so rewrite it first.
         #[cfg(feature = "shadow-dom")]
-        let rewritten = crate::shadow::rewrite_host_context(css);
+        let rewritten = crate::shadow::rewrite_host_context(css, &self.shadow.host_context);
         #[cfg(feature = "shadow-dom")]
         let css = rewritten.as_deref().unwrap_or(css);
         let data = Stylesheet::from_str(

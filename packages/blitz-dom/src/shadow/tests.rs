@@ -1135,3 +1135,348 @@ fn a_path_only_svg_in_a_shadow_root_gets_its_paths() {
     assert_eq!(data.map(|d| d.paths.len()), Some(1));
     assert_eq!(doc.get_client_bounding_rect(svg).unwrap().width, 24.0);
 }
+
+// ---- review fixes ----
+
+/// An id'd element moved from the document into a detached host's shadow tree leaves the id
+/// map: freeing the host then leaves no stale entry for the lookup to index.
+#[test]
+fn ids_moved_into_a_detached_shadow_tree_leave_the_map() {
+    let (mut doc, body) = document("");
+    let (zz, other) = {
+        let mut m = doc.mutate();
+        let keep = el(&mut m, "div", &[]);
+        let zz = el(&mut m, "i", &[("id", "zz")]);
+        let other = el(&mut m, "b", &[("id", "other")]);
+        m.append_children(body, &[keep, zz, other]);
+        m.attach_shadow(keep, ShadowRootMode::Open).unwrap();
+        (zz, other)
+    };
+    assert_eq!(doc.get_element_by_id("zz"), Some(zz));
+    // Straight into a detached shadow tree, then freed with its host.
+    let host = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        m.append_children(root, &[zz]);
+        host
+    };
+    assert_eq!(doc.get_element_by_id("zz"), None);
+    doc.mutate().remove_and_drop_node(host);
+    assert!(doc.get_node(zz).is_none());
+    assert_eq!(doc.get_element_by_id("zz"), None);
+    // Through a detached shadow tree into a detached element.
+    let parked = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        m.append_children(root, &[other]);
+        let parked = el(&mut m, "div", &[]);
+        m.append_children(parked, &[other]);
+        m.remove_node(other);
+        parked
+    };
+    assert_eq!(doc.get_element_by_id("other"), None);
+    doc.mutate().remove_and_drop_node(other);
+    assert_eq!(doc.get_element_by_id("other"), None);
+    let _ = parked;
+}
+
+/// A slot moved from one root to another before a flush keeps the assignment of its new
+/// tree, whichever host is flushed first.
+#[test]
+fn a_slot_moved_between_roots_keeps_its_new_assignment() {
+    for b_first in [false, true] {
+        let (mut doc, body) = document("");
+        let (a, b, la, lb, ra, rb) = {
+            let mut m = doc.mutate();
+            let a = el(&mut m, "div", &[]);
+            let b = el(&mut m, "div", &[]);
+            let la = el(&mut m, "b", &[]);
+            let lb = el(&mut m, "b", &[]);
+            m.append_children(a, &[la]);
+            m.append_children(b, &[lb]);
+            m.append_children(body, &[a, b]);
+            let ra = m.attach_shadow(a, ShadowRootMode::Open).unwrap();
+            let rb = m.attach_shadow(b, ShadowRootMode::Open).unwrap();
+            (a, b, la, lb, ra, rb)
+        };
+        let slot = {
+            let mut m = doc.mutate();
+            let slot = el(&mut m, "slot", &[]);
+            m.append_children(ra, &[slot]);
+            slot
+        };
+        doc.flush_shadow_state();
+        assert_eq!(doc.assigned_nodes(slot, false), vec![la]);
+        {
+            let mut m = doc.mutate();
+            if b_first {
+                // `b` is dirty before the move dirties `a`.
+                m.set_attribute(lb, attr("slot"), "");
+            }
+            m.append_children(rb, &[slot]);
+        }
+        doc.flush_shadow_state();
+        assert_eq!(
+            doc.assigned_nodes(slot, false),
+            vec![lb],
+            "b_first {b_first}"
+        );
+        assert_eq!(doc.assigned_slot(lb), Some(slot));
+        assert_eq!(doc.assigned_slot(la), None);
+        let _ = (a, b);
+    }
+}
+
+/// Freed slots leave the change list, which holds each slot once and is bounded.
+#[test]
+fn slot_changes_forget_freed_slots_and_are_bounded() {
+    let (mut doc, body) = document("");
+    let (host, root) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let light = el(&mut m, "p", &[]);
+        m.append_children(host, &[light]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        (host, root)
+    };
+    // Each round: a new slot takes the light child, then is dropped.
+    for _ in 0..50 {
+        {
+            let mut m = doc.mutate();
+            let slot = el(&mut m, "slot", &[]);
+            m.append_children(root, &[slot]);
+        }
+        doc.flush_shadow_state();
+        doc.mutate().remove_and_drop_all_children(root);
+        doc.flush_shadow_state();
+    }
+    let changes = doc.take_slot_changes();
+    assert!(
+        changes.iter().all(|&s| doc.get_node(s).is_some()),
+        "{} changes, freed slots among them",
+        changes.len()
+    );
+    // Many live slots that change: bounded.
+    let slots: Vec<NodeId> = {
+        let mut m = doc.mutate();
+        let mut slots = Vec::new();
+        for i in 0..(super::MAX_SLOT_CHANGES + 10) {
+            let name = format!("s{i}");
+            let slot = el(&mut m, "slot", &[("name", &name)]);
+            let light = el(&mut m, "p", &[("slot", &name)]);
+            m.append_children(root, &[slot]);
+            m.append_children(host, &[light]);
+            slots.push(slot);
+        }
+        slots
+    };
+    doc.flush_shadow_state();
+    let changes = doc.take_slot_changes();
+    assert_eq!(changes.len(), super::MAX_SLOT_CHANGES);
+    let mut unique = changes.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), changes.len());
+    let _ = slots;
+}
+
+/// Adopting a list with duplicates records each adopter once, and the list is bounded.
+#[test]
+fn adopted_lists_are_deduplicated_and_bounded() {
+    let (mut doc, body) = document("");
+    let (root, div) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let div = el(&mut m, "div", &[]);
+        m.append_children(root, &[div]);
+        (root, div)
+    };
+    let (red, blue) = {
+        let mut m = doc.mutate();
+        let red = m.create_sheet().unwrap();
+        m.replace_sheet(red, "div { color: rgb(255, 0, 0) }")
+            .unwrap();
+        let blue = m.create_sheet().unwrap();
+        m.replace_sheet(blue, "div { color: rgb(0, 0, 255) }")
+            .unwrap();
+        (red, blue)
+    };
+    let list: Vec<_> = (0..500).flat_map(|_| [red, blue]).collect();
+    doc.mutate()
+        .set_adopted_sheets(SheetScope::ShadowRoot(root), &list)
+        .unwrap();
+    assert_eq!(doc.adopting_root_count(red), 1);
+    assert_eq!(doc.adopting_root_count(blue), 1);
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, div), BLUE);
+    // The last occurrence decides the order.
+    doc.mutate()
+        .set_adopted_sheets(SheetScope::ShadowRoot(root), &[blue, red, blue, red])
+        .unwrap();
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, div), RED);
+    let long = vec![red; super::styles::MAX_ADOPTED_SHEETS + 1];
+    assert_eq!(
+        doc.mutate()
+            .set_adopted_sheets(SheetScope::ShadowRoot(root), &long),
+        Err(ShadowError::TooManySheets)
+    );
+}
+
+/// Distinct adopted lists each build cascade data: counted per distinct list, shared lists
+/// once, and a new list past the limit is refused (its root gets none of its sheets).
+#[test]
+fn cascade_data_is_counted_per_distinct_list_and_bounded() {
+    let (mut doc, body) = document("");
+    let big = {
+        let mut m = doc.mutate();
+        let big = m.create_sheet().unwrap();
+        m.replace_sheet(
+            big,
+            "p, q { color: rgb(0, 0, 255) } a { color: red } @media all { b { top: 0 } }",
+        )
+        .unwrap();
+        big
+    };
+    let mut roots = Vec::new();
+    let mut divs = Vec::new();
+    {
+        let mut m = doc.mutate();
+        for _ in 0..4 {
+            let host = el(&mut m, "div", &[]);
+            m.append_children(body, &[host]);
+            let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+            let p = el(&mut m, "p", &[]);
+            m.append_children(root, &[p]);
+            roots.push(root);
+            divs.push(p);
+        }
+    }
+    // Shared: one entry of 4 selectors (p, q, a, b).
+    assert_eq!(doc.shadow_cascade_cost_of_adoption(roots[0], &[big]), 4);
+    for &r in &roots {
+        doc.mutate()
+            .set_adopted_sheets(SheetScope::ShadowRoot(r), &[big])
+            .unwrap();
+    }
+    doc.flush_shadow_state();
+    let stats = doc.shadow_cascade_stats();
+    assert_eq!((stats.entries, stats.selectors), (1, 4));
+    assert_eq!(
+        doc.shadow_cascade_cost_of_adoption(roots[1], &[big, big]),
+        0
+    );
+    // Distinct: [big, e_i] per root.
+    let mut uniques = Vec::new();
+    for &r in &roots[..3] {
+        let mut m = doc.mutate();
+        let e = m.create_sheet().unwrap();
+        m.replace_sheet(e, "i { top: 0 }").unwrap();
+        uniques.push(e);
+        m.set_adopted_sheets(SheetScope::ShadowRoot(r), &[big, e])
+            .unwrap();
+    }
+    doc.flush_shadow_state();
+    let stats = doc.shadow_cascade_stats();
+    assert_eq!((stats.entries, stats.selectors), (4, 4 + 3 * 5));
+    assert_eq!(doc.shadow_cascade_uses_of_sheet(big), (4, 4));
+    // Past the limit, a new list is refused (the root's old list, given back first, leaves
+    // room for 4 selectors, not the new list's 5).
+    doc.set_shadow_cascade_limit(Some(stats.selectors));
+    let e = {
+        let mut m = doc.mutate();
+        let e = m.create_sheet().unwrap();
+        m.replace_sheet(e, "i { top: 0 }").unwrap();
+        m.set_adopted_sheets(SheetScope::ShadowRoot(roots[3]), &[big, e])
+            .unwrap();
+        e
+    };
+    doc.resolve(0.0);
+    let stats = doc.shadow_cascade_stats();
+    assert_eq!((stats.entries, stats.refused), (3, 1));
+    assert_eq!(color(&doc, divs[3]), BLACK);
+    assert_eq!(color(&doc, divs[0]), BLUE);
+    // Freed roots give their entries back.
+    doc.set_shadow_cascade_limit(None);
+    for &r in &roots {
+        let host = doc.shadow_host_of(r).unwrap();
+        doc.mutate().remove_and_drop_node(host);
+    }
+    doc.flush_shadow_state();
+    assert_eq!(doc.shadow_cascade_stats().entries, 0);
+    assert_eq!(doc.shadow_cascade_stats().selectors, 0);
+    let _ = (uniques, e);
+}
+
+/// `:host-context()` arguments are registered per document and charged there.
+#[test]
+fn host_context_arguments_belong_to_their_document() {
+    let (mut a, body) = document("");
+    {
+        let mut m = a.mutate();
+        let host = el(&mut m, "div", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let s = style(&mut m, ":host-context(.only-in-a) p { color: red }");
+        m.append_children(root, &[s]);
+    }
+    a.resolve(0.0);
+    let (b, _) = document(":host-context(.x) p { color: red }");
+    assert!(a.host_context_bytes() > 0);
+    let args = |d: &BaseDocument| -> Vec<String> {
+        d.shadow
+            .host_context
+            .entries_from(0)
+            .into_iter()
+            .map(|(_, x)| x.to_string())
+            .collect()
+    };
+    assert_eq!(args(&a), [".only-in-a"]);
+    assert_eq!(args(&b), [".x"]);
+}
+
+/// Replacing a sheet rebuilds the lists holding it with as many selectors: at the limit, the
+/// old lists are given back before the new ones are counted, so nothing is refused.
+#[test]
+fn replacing_a_sheet_at_the_cascade_limit_keeps_its_roots_styled() {
+    let (mut doc, body) = document("");
+    let css = "p { color: rgb(0, 0, 255) }";
+    let (big, mut ps) = {
+        let mut m = doc.mutate();
+        let big = m.create_sheet().unwrap();
+        m.replace_sheet(big, css).unwrap();
+        (big, Vec::new())
+    };
+    for unique in [false, false, true] {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let p = el(&mut m, "p", &[]);
+        m.append_children(root, &[p]);
+        let mut list = vec![big];
+        if unique {
+            let e = m.create_sheet().unwrap();
+            m.replace_sheet(e, "i { top: 0 }").unwrap();
+            list.push(e);
+        }
+        m.set_adopted_sheets(SheetScope::ShadowRoot(root), &list)
+            .unwrap();
+        ps.push(p);
+    }
+    doc.resolve(0.0);
+    let stats = doc.shadow_cascade_stats();
+    assert_eq!((stats.entries, stats.selectors), (2, 3));
+    doc.set_shadow_cascade_limit(Some(stats.selectors));
+    doc.mutate().replace_sheet(big, css).unwrap();
+    doc.resolve(0.0);
+    assert_eq!(doc.shadow_cascade_stats(), stats);
+    for p in ps {
+        assert_eq!(color(&doc, p), BLUE);
+    }
+}

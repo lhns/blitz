@@ -6,6 +6,12 @@
 //! `Stylist::author_data_cache`. To make that sharing likely, a constructed sheet is parsed
 //! once and handed to every adopter, and a `<style>` in a shadow tree whose text equals a
 //! live one's reuses that sheet.
+//!
+//! Each distinct list still builds its own `CascadeData` (a page that gives every root a
+//! list of its own, such as `[shared, unique_i]`, builds one per root). The document counts
+//! them (`cascade`: one entry per distinct list, the selectors it holds) for the embedder's
+//! ledger, and refuses a new one past `cascade_limit` selectors: that root's sheets are left
+//! out.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -13,7 +19,7 @@ use std::hash::{Hash, Hasher};
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::stylesheets::{CustomMediaMap, DocumentStyleSheet, Origin, OriginSet};
+use style::stylesheets::{CssRule, CustomMediaMap, DocumentStyleSheet, Origin, OriginSet};
 
 use super::{ShadowError, ShadowRootData};
 use crate::node::SpecialElementData;
@@ -21,6 +27,9 @@ use crate::{BaseDocument, DocumentMutator};
 
 /// The most constructed sheets alive at once in a document.
 pub const MAX_CONSTRUCTED_SHEETS: usize = 4096;
+
+/// The longest `adoptedStyleSheets` list a scope takes.
+pub const MAX_ADOPTED_SHEETS: usize = 1024;
 
 /// A constructed stylesheet (`new CSSStyleSheet()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +87,61 @@ pub(crate) struct ShadowSheets {
     owner_interned: HashMap<NodeId, (u64, DocumentStyleSheet)>,
     /// A root or sheet went away: drop unused cascade data from Stylo's cache.
     prune_cache: bool,
+    /// The distinct sheet lists roots have built cascade data for, by the lists' sheet
+    /// pointers. An entry exists only while a root holds its list (and so its sheets), so a
+    /// pointer is never reused while it is a key.
+    cascade: HashMap<Box<[usize]>, CascadeEntry>,
+    /// The selectors of every entry of `cascade`.
+    cascade_selectors: usize,
+    /// The most selectors `cascade` may hold: a new entry past it is refused.
+    cascade_limit: Option<usize>,
+    /// The lists refused so far.
+    cascade_refused: usize,
+}
+
+/// A dirty root, its sheets and, when its list changed, the list's key.
+type StylePlan = (NodeId, Vec<DocumentStyleSheet>, Option<Box<[usize]>>);
+
+/// One distinct sheet list with cascade data.
+struct CascadeEntry {
+    roots: u32,
+    selectors: usize,
+}
+
+/// The cascade data shadow roots built, for an embedder's ledger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CascadeStats {
+    /// Distinct sheet lists (each its own `CascadeData`).
+    pub entries: usize,
+    /// Selectors in them, each comma-separated selector once per list.
+    pub selectors: usize,
+    /// Lists refused past the limit (their roots' sheets are left out).
+    pub refused: usize,
+}
+
+fn cascade_key(sheets: &[DocumentStyleSheet]) -> Box<[usize]> {
+    sheets.iter().map(|s| &*s.0 as *const _ as usize).collect()
+}
+
+/// The selectors of `sheet` (each of a comma-separated list), nested rules included.
+fn count_selectors(
+    sheet: &DocumentStyleSheet,
+    guard: &style::shared_lock::SharedRwLockReadGuard,
+) -> usize {
+    fn walk(rules: &[CssRule], guard: &style::shared_lock::SharedRwLockReadGuard) -> usize {
+        rules
+            .iter()
+            .map(|rule| {
+                let own = match rule {
+                    CssRule::Style(style) => style.read_with(guard).selectors.len(),
+                    _ => 0,
+                };
+                own + walk(rule.children(guard), guard)
+            })
+            .sum()
+    }
+    use style::stylesheets::StylesheetInDocument;
+    walk(sheet.0.contents(guard).rules(guard), guard)
 }
 
 impl ShadowSheets {
@@ -132,6 +196,19 @@ fn dedupe_keep_last(sheets: &mut Vec<DocumentStyleSheet>) {
     }
     out.reverse();
     *sheets = out;
+}
+
+/// `ids` without duplicates, each where it last occurs.
+fn dedupe_ids_keep_last(ids: &[SheetId]) -> Vec<SheetId> {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    let mut out: Vec<SheetId> = ids
+        .iter()
+        .rev()
+        .filter(|id| seen.insert(**id))
+        .copied()
+        .collect();
+    out.reverse();
+    out
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -229,6 +306,12 @@ impl DocumentMutator<'_> {
         scope: SheetScope,
         ids: &[SheetId],
     ) -> Result<(), ShadowError> {
+        if ids.len() > MAX_ADOPTED_SHEETS {
+            return Err(ShadowError::TooManySheets);
+        }
+        // Each sheet once, where it last occurs (where it cascades): the adopter lists below
+        // then cost one pass, not one per duplicate.
+        let ids = &dedupe_ids_keep_last(ids);
         let sheets = &self.doc.shadow.sheets;
         if ids
             .iter()
@@ -306,6 +389,97 @@ impl BaseDocument {
     ) -> Option<*const style::stylist::CascadeData> {
         let data = self.get_node(root)?.root_data()?;
         Some(&*data.styles.data as *const _)
+    }
+
+    /// The number of shadow roots adopting `id` (one entry per root).
+    #[cfg(test)]
+    pub(crate) fn adopting_root_count(&self, id: SheetId) -> usize {
+        self.shadow
+            .sheets
+            .get(id)
+            .map_or(0, |s| s.adopting_roots.len())
+    }
+
+    /// The cascade data shadow roots hold, as of the last style flush.
+    pub fn shadow_cascade_stats(&self) -> CascadeStats {
+        let sheets = &self.shadow.sheets;
+        CascadeStats {
+            entries: sheets.cascade.len(),
+            selectors: sheets.cascade_selectors,
+            refused: sheets.cascade_refused,
+        }
+    }
+
+    /// Bounds the selectors of all roots' distinct cascade data (None: no bound). A root whose
+    /// new list would pass it gets none of its sheets.
+    pub fn set_shadow_cascade_limit(&mut self, selectors: Option<usize>) {
+        self.shadow.sheets.cascade_limit = selectors;
+    }
+
+    /// The selectors a new cascade entry would hold if `root` adopted `ids` (0 when another
+    /// root already built that list). Exact after `flush_shadow_styles`.
+    pub fn shadow_cascade_cost_of_adoption(&self, root: NodeId, ids: &[SheetId]) -> usize {
+        let Some(data) = self.get_node(root).and_then(|n| n.root_data()) else {
+            return 0;
+        };
+        let wanted = self.wanted_sheets(root, data, &dedupe_ids_keep_last(ids));
+        if wanted.is_empty()
+            || self
+                .shadow
+                .sheets
+                .cascade
+                .contains_key(&cascade_key(&wanted))
+        {
+            return 0;
+        }
+        let guard = self.guard.read();
+        wanted.iter().map(|s| count_selectors(s, &guard)).sum()
+    }
+
+    /// How many distinct cascade lists hold the constructed sheet `id`, and its selectors:
+    /// replacing it rebuilds each of them.
+    pub fn shadow_cascade_uses_of_sheet(&self, id: SheetId) -> (usize, usize) {
+        let Some(sheet) = self.shadow.sheets.get(id) else {
+            return (0, 0);
+        };
+        let ptr = &*sheet.sheet.0 as *const _ as usize;
+        let uses = (self.shadow.sheets.cascade.keys())
+            .filter(|key| key.contains(&ptr))
+            .count();
+        (uses, count_selectors(&sheet.sheet, &self.guard.read()))
+    }
+
+    /// The sheets `root` cascades: its tree's sheets in tree order, then `adopted`, each once.
+    fn wanted_sheets(
+        &self,
+        root: NodeId,
+        data: &ShadowRootData,
+        adopted: &[SheetId],
+    ) -> Vec<DocumentStyleSheet> {
+        let mut tree: Vec<(Vec<usize>, DocumentStyleSheet)> = data
+            .tree_sheets
+            .iter()
+            .map(|(owner, sheet)| (self.tree_order_key(*owner, root), sheet.clone()))
+            .collect();
+        tree.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut wanted: Vec<DocumentStyleSheet> =
+            tree.into_iter().map(|(_, sheet)| sheet).collect();
+        wanted.extend(self.shadow.sheets.sheets_of(adopted));
+        dedupe_keep_last(&mut wanted);
+        wanted
+    }
+
+    /// `root` gives up its cascade entry.
+    fn release_cascade_key(&mut self, key: Option<Box<[usize]>>) {
+        let Some(key) = key else { return };
+        let sheets = &mut self.shadow.sheets;
+        if let Some(entry) = sheets.cascade.get_mut(&key) {
+            entry.roots -= 1;
+            if entry.roots == 0 {
+                sheets.cascade_selectors -= entry.selectors;
+                sheets.cascade.remove(&key);
+            }
+        }
     }
 
     pub(crate) fn mark_root_styles_dirty(&mut self, root: NodeId) {
@@ -469,6 +643,7 @@ impl BaseDocument {
         }
         sheets.owner_root.retain(|_, r| *r != root);
         sheets.prune_cache = true;
+        self.release_cascade_key(data.cascade_key);
         self.shadow.dirty_roots.retain(|r| *r != root);
         self.shadow.roots.retain(|r| *r != root);
         self.nodes.remove_shadow_root();
@@ -587,24 +762,60 @@ impl BaseDocument {
     }
 
     /// Rebuilds the cascade data of every root whose sheets changed (before styling), and
-    /// restyles those hosts' subtrees.
-    pub(crate) fn flush_shadow_styles(&mut self) {
+    /// restyles those hosts' subtrees. Part of `flush_shadow_state`; alone, it brings
+    /// `shadow_cascade_stats` up to date without the `:host-context()` matching.
+    pub fn flush_shadow_styles(&mut self) {
         let roots = std::mem::take(&mut self.shadow.dirty_roots);
         let mut prune = std::mem::take(&mut self.shadow.sheets.prune_cache);
+        // Each dirty root's list. Roots whose list changed give their old entry back first,
+        // so a list rebuilt with as many selectors (a replaced sheet) is not refused.
+        let mut plans: Vec<StylePlan> = Vec::new();
         for root in roots {
             let Some(data) = self.get_node(root).and_then(|n| n.root_data()) else {
                 continue;
             };
-            let mut tree: Vec<(Vec<usize>, DocumentStyleSheet)> = data
-                .tree_sheets
-                .iter()
-                .map(|(owner, sheet)| (self.tree_order_key(*owner, root), sheet.clone()))
-                .collect();
-            tree.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut wanted: Vec<DocumentStyleSheet> =
-                tree.into_iter().map(|(_, sheet)| sheet).collect();
-            wanted.extend(self.shadow.sheets.sheets_of(&data.adopted));
-            dedupe_keep_last(&mut wanted);
+            let wanted = self.wanted_sheets(root, data, &data.adopted);
+            let key = (!wanted.is_empty()).then(|| cascade_key(&wanted));
+            let changed = key != data.cascade_key;
+            if changed {
+                let old = self.nodes[root].root_data_mut().unwrap().cascade_key.take();
+                self.release_cascade_key(old);
+            }
+            plans.push((root, wanted, changed.then_some(key).flatten()));
+        }
+        for (root, mut wanted, key) in plans {
+            if let Some(k) = key {
+                // A list no root built yet is a new cascade entry: bounded.
+                if !self.shadow.sheets.cascade.contains_key(&k) {
+                    let selectors: usize = {
+                        let guard = self.guard.read();
+                        wanted.iter().map(|s| count_selectors(s, &guard)).sum()
+                    };
+                    let sheets = &mut self.shadow.sheets;
+                    if sheets
+                        .cascade_limit
+                        .is_some_and(|limit| sheets.cascade_selectors + selectors > limit)
+                    {
+                        sheets.cascade_refused += 1;
+                        wanted.clear();
+                    } else {
+                        sheets.cascade_selectors += selectors;
+                        sheets.cascade.insert(
+                            k.clone(),
+                            CascadeEntry {
+                                roots: 0,
+                                selectors,
+                            },
+                        );
+                    }
+                }
+                if let Some(entry) = self.shadow.sheets.cascade.get_mut(&k) {
+                    if !wanted.is_empty() {
+                        entry.roots += 1;
+                        self.nodes[root].root_data_mut().unwrap().cascade_key = Some(k);
+                    }
+                }
+            }
 
             let Self {
                 nodes,
