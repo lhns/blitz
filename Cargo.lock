@@ -3321,7 +3321,7 @@ dependencies = [
 [[package]]
 name = "fontique"
 version = "0.13.0"
-source = "git+https://github.com/lhns/parley?rev=adf3664abf8ba77c6f33fafd9ca21a086d089329#adf3664abf8ba77c6f33fafd9ca21a086d089329"
+source = "git+https://github.com/lhns/parley?rev=d65fb091e4dd0617bb83b49eea371a6b3547fe83#d65fb091e4dd0617bb83b49eea371a6b3547fe83"
 dependencies = [
  "hashbrown 0.17.1",
  "linebender_resource_handle",
@@ -6237,7 +6237,7 @@ dependencies = [
 [[package]]
 name = "parley"
 version = "0.13.0"
-source = "git+https://github.com/lhns/parley?rev=adf3664abf8ba77c6f33fafd9ca21a086d089329#adf3664abf8ba77c6f33fafd9ca21a086d089329"
+source = "git+https://github.com/lhns/parley?rev=d65fb091e4dd0617bb83b49eea371a6b3547fe83#d65fb091e4dd0617bb83b49eea371a6b3547fe83"
 dependencies = [
  "fontique",
  "hashbrown 0.17.1",
@@ -6267,7 +6267,7 @@ dependencies = [
 [[package]]
 name = "parley_data"
 version = "0.13.0"
-source = "git+https://github.com/lhns/parley?rev=adf3664abf8ba77c6f33fafd9ca21a086d089329#adf3664abf8ba77c6f33fafd9ca21a086d089329"
+source = "git+https://github.com/lhns/parley?rev=d65fb091e4dd0617bb83b49eea371a6b3547fe83#d65fb091e4dd0617bb83b49eea371a6b3547fe83"
 dependencies = [
  "icu_collections",
  "icu_properties",
@@ -6276,12 +6276,12 @@ dependencies = [
 [[package]]
 name = "parley_emoji"
 version = "0.13.0"
-source = "git+https://github.com/lhns/parley?rev=adf3664abf8ba77c6f33fafd9ca21a086d089329#adf3664abf8ba77c6f33fafd9ca21a086d089329"
+source = "git+https://github.com/lhns/parley?rev=d65fb091e4dd0617bb83b49eea371a6b3547fe83#d65fb091e4dd0617bb83b49eea371a6b3547fe83"
 
 [[package]]
 name = "parley_engine"
 version = "0.13.0"
-source = "git+https://github.com/lhns/parley?rev=adf3664abf8ba77c6f33fafd9ca21a086d089329#adf3664abf8ba77c6f33fafd9ca21a086d089329"
+source = "git+https://github.com/lhns/parley?rev=d65fb091e4dd0617bb83b49eea371a6b3547fe83#d65fb091e4dd0617bb83b49eea371a6b3547fe83"
 dependencies = [
  "fontique",
  "harfrust",

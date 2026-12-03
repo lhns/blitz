@@ -935,6 +935,8 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
     } else {
         node.attr(local_name!("value")).unwrap_or("").to_string()
     };
+    // A password shows a bullet per character; the editor keeps the text for forms and scripts.
+    let masked = !is_multiline && node.attr(local_name!("type")) == Some("password");
     let is_focussed = node.is_focussed();
     let node_id = node.id;
     let element = &mut node.data.downcast_element_mut().unwrap();
@@ -956,6 +958,7 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
     };
 
     let editor = &mut text_input_data.editor;
+    editor.set_mask(masked.then_some('•'));
     style_text_editor(editor, parley_style, alignment, base_direction, scale);
     text_input_data.placeholder = placeholder.map(|(text, style)| {
         let mut editor = Box::new(parley::PlainEditor::new(16.0));
