@@ -231,9 +231,8 @@ pub(crate) fn build_table_context(
     let mut cursor = ColumnCursor::default();
 
     let wm = table_wm(doc, table_root_node_id);
+    let children = doc.nodes.take_composed_children(table_root_node_id);
     let root_node = &mut doc.nodes[table_root_node_id];
-
-    let children = std::mem::take(&mut root_node.children);
 
     let Some(stylo_styles) = root_node.primary_styles() else {
         panic!("Ignoring table because it has no styles");
@@ -438,8 +437,8 @@ pub(crate) fn build_table_context(
         .chain(oof_children.iter().map(|(node_id, _)| *node_id))
         .chain(captions.iter().map(|caption| caption.node_id))
         .collect();
-    let root_node = &mut doc.nodes[table_root_node_id];
-    root_node.children = children;
+    doc.nodes
+        .restore_composed_children(table_root_node_id, children);
 
     (
         TableContext {
@@ -480,11 +479,11 @@ fn collect_columns(
     match display.inside() {
         DisplayInside::TableColumnGroup => {
             let first_column = columns.len();
-            let children = std::mem::take(&mut doc.nodes[node_id].children);
+            let children = doc.nodes.take_composed_children(node_id);
             for child_id in children.iter().copied() {
                 collect_columns(doc, child_id, wm, columns, column_sizes);
             }
-            doc.nodes[node_id].children = children;
+            doc.nodes.restore_composed_children(node_id, children);
             for column in &mut columns[first_column..] {
                 column.group.get_or_insert(node_id);
             }
@@ -595,7 +594,7 @@ fn collect_table_cells(
         | DisplayInside::TableFooterGroup
         | DisplayInside::Contents => {
             let first_row = rows.len();
-            let children = std::mem::take(&mut doc.nodes[node_id].children);
+            let children = doc.nodes.take_composed_children(node_id);
             for child_id in children.iter().copied() {
                 doc.nodes[child_id]
                     .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
@@ -616,7 +615,7 @@ fn collect_table_cells(
                     percent_columns,
                 );
             }
-            doc.nodes[node_id].children = children;
+            doc.nodes.restore_composed_children(node_id, children);
             if display.inside() != DisplayInside::Contents {
                 for row in &mut rows[first_row..] {
                     row.group.get_or_insert(node_id);
@@ -639,7 +638,7 @@ fn collect_table_cells(
                 is_constrained: height.is_some(),
             });
 
-            let children = std::mem::take(&mut doc.nodes[node_id].children);
+            let children = doc.nodes.take_composed_children(node_id);
             for child_id in children.iter().copied() {
                 collect_table_cells(
                     doc,
@@ -658,7 +657,7 @@ fn collect_table_cells(
                     percent_columns,
                 );
             }
-            doc.nodes[node_id].children = children;
+            doc.nodes.restore_composed_children(node_id, children);
         }
         DisplayInside::TableCell => {
             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);

@@ -41,6 +41,9 @@ pub struct NodeTree {
     /// Scroll offset of the viewport (the root element scrolls the viewport,
     /// so its offset lives here rather than on the node).
     viewport_scroll: crate::Point<f64>,
+    /// Live shadow roots: lets the shadow-aware walks skip their checks on pages without any.
+    #[cfg(feature = "shadow-dom")]
+    shadow_root_count: usize,
 }
 
 impl NodeTree {
@@ -49,7 +52,26 @@ impl NodeTree {
             map: SlotMap::with_key(),
             geometry_generation: AtomicU64::new(1),
             viewport_scroll: crate::Point::ZERO,
+            #[cfg(feature = "shadow-dom")]
+            shadow_root_count: 0,
         }
+    }
+
+    /// The number of live shadow roots.
+    #[cfg(feature = "shadow-dom")]
+    #[inline]
+    pub(crate) fn shadow_root_count(&self) -> usize {
+        self.shadow_root_count
+    }
+
+    #[cfg(feature = "shadow-dom")]
+    pub(crate) fn add_shadow_root(&mut self) {
+        self.shadow_root_count += 1;
+    }
+
+    #[cfg(feature = "shadow-dom")]
+    pub(crate) fn remove_shadow_root(&mut self) {
+        self.shadow_root_count -= 1;
     }
 
     pub fn viewport_scroll(&self) -> crate::Point<f64> {

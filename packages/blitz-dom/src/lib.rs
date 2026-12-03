@@ -59,6 +59,9 @@ mod resolved_style;
 /// Scrolling of nodes and the viewport, and scroll animations.
 mod scrolling;
 mod selection;
+/// Shadow DOM: shadow roots, slots, scoped styles, constructable stylesheets.
+#[cfg(feature = "shadow-dom")]
+pub mod shadow;
 /// Implementations that interact with servo's style engine
 mod stylo;
 mod stylo_to_cursor_icon;

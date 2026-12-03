@@ -78,7 +78,8 @@ impl BaseDocument {
         }
 
         let mut damage_from_children = RestyleDamage::empty();
-        let children = std::mem::take(&mut self.nodes[node_id].children);
+        // The composed tree: a host's shadow tree, a slot's assigned nodes.
+        let children = self.nodes.take_composed_children(node_id);
         for child in children.iter() {
             damage_from_children |= self.propagate_damage_flags(*child);
         }
@@ -104,7 +105,7 @@ impl BaseDocument {
         damage |= damage_from_children;
 
         // Put children back
-        self.nodes[node_id].children = children;
+        self.nodes.restore_composed_children(node_id, children);
 
         if damage.contains(CONSTRUCT_BOX) {
             damage.insert(RestyleDamage::RELAYOUT);
@@ -302,12 +303,22 @@ impl BaseDocument {
         };
         let is_anonymous = node.is_anonymous();
         let has_damage = node.damage().is_some_and(|d| !d.is_empty());
-        if !has_damage && !node.has_damaged_descendants() && !is_anonymous {
+        // A shadow root carries no bits of its own: always look inside.
+        if !has_damage
+            && !node.has_damaged_descendants()
+            && !is_anonymous
+            && !node.flags.is_shadow_root()
+        {
             return;
         }
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
         let children = std::mem::take(&mut node.children);
         let (before, after) = (node.before(), node.after());
+        // Light plus shadow: every node whose bits were set, slotted or not.
+        #[cfg(feature = "shadow-dom")]
+        if let Some(root) = node.shadow_root_id() {
+            self.clear_damage_and_dirty_flags(root);
+        }
 
         for anon_id in anonymous_blocks.iter() {
             self.clear_damage_and_dirty_flags(*anon_id);

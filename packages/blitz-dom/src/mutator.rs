@@ -115,6 +115,25 @@ impl DocumentMutator<'_> {
         }
     }
 
+    #[cfg(feature = "shadow-dom")]
+    pub(crate) fn set_mutations_occurred(&mut self) {
+        self.mutations_occurred = true;
+    }
+
+    /// Whether `node_id` is inside a shadow tree (its ids stay out of the document's id map).
+    #[inline]
+    fn in_shadow_tree(&self, node_id: NodeId) -> bool {
+        #[cfg(feature = "shadow-dom")]
+        return self.doc.nodes[node_id]
+            .containing_shadow_root_id()
+            .is_some();
+        #[cfg(not(feature = "shadow-dom"))]
+        {
+            let _ = node_id;
+            false
+        }
+    }
+
     // Query methods
 
     pub fn node_has_parent(&self, node_id: NodeId) -> bool {
@@ -257,8 +276,7 @@ impl DocumentMutator<'_> {
             // Also insert damage on the parent element, since text content changes
             // affect the parent's layout (text may wrap differently, change size, etc.)
             if let Some(parent_id) = parent_id {
-                let parent = &mut self.doc.nodes[parent_id];
-                parent.insert_damage(ALL_DAMAGE);
+                self.doc.insert_damage_box_owner(parent_id, ALL_DAMAGE);
             }
 
             self.maybe_record_node(parent_id);
@@ -286,7 +304,7 @@ impl DocumentMutator<'_> {
                     );
                 }
                 if let Some(parent_id) = parent_id {
-                    self.doc.nodes[parent_id].insert_damage(ALL_DAMAGE);
+                    self.doc.insert_damage_box_owner(parent_id, ALL_DAMAGE);
                 }
                 Ok(())
             }
@@ -320,8 +338,14 @@ impl DocumentMutator<'_> {
 
             self.restyle_for_attribute_change(node_id, &name.local);
         }
+        #[cfg(feature = "shadow-dom")]
+        self.doc.shadow_note_attribute_change(node_id, &name.local);
 
-        if name.ns == ns!() && name.local == local_name!("id") && node_is_in_document {
+        if name.ns == ns!()
+            && name.local == local_name!("id")
+            && node_is_in_document
+            && !self.in_shadow_tree(node_id)
+        {
             if let Some(old_id) = self.doc.nodes[node_id]
                 .element_data()
                 .map(|element| element.id.clone())
@@ -461,8 +485,14 @@ impl DocumentMutator<'_> {
 
             self.restyle_for_attribute_change(node_id, &name.local);
         }
+        #[cfg(feature = "shadow-dom")]
+        self.doc.shadow_note_attribute_change(node_id, &name.local);
 
-        if name.ns == ns!() && name.local == local_name!("id") && node_is_in_document {
+        if name.ns == ns!()
+            && name.local == local_name!("id")
+            && node_is_in_document
+            && !self.in_shadow_tree(node_id)
+        {
             if let Some(old_id) = self.doc.nodes[node_id]
                 .element_data()
                 .and_then(|element| element.id.clone())
@@ -613,10 +643,12 @@ impl DocumentMutator<'_> {
         // Update child_idx values
         if let Some(parent_id) = node.parent.take() {
             self.mutations_occurred |= node_is_in_document;
+            self.doc.insert_damage_box_owner(parent_id, ALL_DAMAGE);
             let parent = &mut self.doc.nodes[parent_id];
-            parent.insert_damage(ALL_DAMAGE);
             let index = parent.index_of_child(node_id).unwrap_or(0);
             parent.children.retain(|id| *id != node_id);
+            #[cfg(feature = "shadow-dom")]
+            self.doc.shadow_note_child_list_change(parent_id, node_id);
             if node_is_in_document {
                 self.restyle_for_child_list_change(parent_id, index..index);
                 devtools!(
@@ -641,14 +673,19 @@ impl DocumentMutator<'_> {
     ) -> Option<Node> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         self.process_removed_subtree(node_id);
+        // Slot assignment must see the subtree before it is freed.
+        #[cfg(feature = "shadow-dom")]
+        if let Some(parent_id) = self.doc.nodes[node_id].parent {
+            self.doc.shadow_note_child_list_change(parent_id, node_id);
+        }
 
         let node = self.doc.drop_node_ignoring_parent_with(node_id, on_drop);
         self.mutations_occurred |= node_is_in_document;
 
         // Update child_idx values
         if let Some(parent_id) = node.as_ref().and_then(|node| node.parent) {
+            self.doc.insert_damage_box_owner(parent_id, ALL_DAMAGE);
             let parent = &mut self.doc.nodes[parent_id];
-            parent.insert_damage(ALL_DAMAGE);
             let parent_is_in_doc = parent.flags.is_in_document();
             let index = parent.index_of_child(node_id).unwrap_or(0);
             parent.children.retain(|id| *id != node_id);
@@ -668,10 +705,23 @@ impl DocumentMutator<'_> {
     }
 
     pub fn remove_and_drop_all_children(&mut self, node_id: NodeId) {
+        #[cfg(feature = "shadow-dom")]
+        let had_slot = self.doc.has_shadow_roots()
+            && self.doc.nodes[node_id]
+                .children
+                .iter()
+                .any(|child| self.doc.subtree_has_slot(*child));
         let parent = &mut self.doc.nodes[node_id];
         let parent_is_in_doc = parent.flags.is_in_document();
         let children = mem::take(&mut parent.children);
         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
+        #[cfg(feature = "shadow-dom")]
+        if !children.is_empty() {
+            self.doc.shadow_note_children_cleared(node_id, had_slot);
+            if self.doc.nodes[node_id].flags.is_shadow_root() {
+                self.doc.insert_damage_box_owner(node_id, ALL_DAMAGE);
+            }
+        }
 
         if parent_is_in_doc {
             self.restyle_for_child_list_change(node_id, 0..0);
@@ -727,6 +777,11 @@ impl DocumentMutator<'_> {
         // A table's `cellpadding` is a presentational hint on its cells, not on the table.
         let restyles_cells = *attr == local_name!("cellpadding")
             && node.data.is_element_with_tag_name(&local_name!("table"));
+        // Servo snapshots don't map `exportparts`, and `::part()` rules live in other scopes:
+        // restyle the element's composed subtree (a host's shadow tree included).
+        #[cfg(feature = "shadow-dom")]
+        let restyles_cells =
+            restyles_cells || *attr == local_name!("part") || &**attr == "exportparts";
         if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
             data.hint |= if is_style {
                 RestyleHint::RESTYLE_STYLE_ATTRIBUTE
@@ -805,6 +860,13 @@ impl DocumentMutator<'_> {
             self.doc.nodes[parent_id].children = children;
         }
 
+        // A shadow root has no style data: its host restyles its composed children.
+        #[cfg(feature = "shadow-dom")]
+        let parent_id = if self.doc.nodes[parent_id].flags.is_shadow_root() {
+            self.doc.nodes[parent_id].parent.unwrap()
+        } else {
+            parent_id
+        };
         let parent = &mut self.doc.nodes[parent_id];
         if !hint.is_empty() {
             if let Some(mut data) = parent
@@ -891,10 +953,13 @@ impl DocumentMutator<'_> {
                 continue;
             };
 
+            self.doc.insert_damage_box_owner(old_parent_id, ALL_DAMAGE);
             let old_parent = &mut self.doc.nodes[old_parent_id];
-            old_parent.insert_damage(ALL_DAMAGE);
             let index = old_parent.index_of_child(child_id).unwrap_or(0);
             old_parent.children.retain(|id| *id != child_id);
+            #[cfg(feature = "shadow-dom")]
+            self.doc
+                .shadow_note_child_list_change(old_parent_id, child_id);
 
             if child_was_in_doc {
                 self.restyle_for_child_list_change(old_parent_id, index..index);
@@ -910,8 +975,8 @@ impl DocumentMutator<'_> {
             self.maybe_record_node(old_parent_id);
         }
 
+        self.doc.insert_damage_box_owner(parent_id, ALL_DAMAGE);
         let new_parent = &mut self.doc.nodes[parent_id];
-        new_parent.insert_damage(ALL_DAMAGE);
         let index = insert_children_fn(new_parent, child_ids);
 
         if new_parent_is_in_document {
@@ -938,10 +1003,17 @@ impl DocumentMutator<'_> {
                 );
             }
 
+            #[cfg(feature = "shadow-dom")]
+            self.doc.shadow_note_child_list_change(parent_id, child_id);
+
             if new_parent_is_in_document && !child_was_in_doc {
                 self.process_added_subtree(child_id);
             } else if !new_parent_is_in_document && child_was_in_doc {
                 self.process_removed_subtree(child_id);
+            } else if new_parent_is_in_document {
+                // Moved within the document: its sheets may now belong to another scope.
+                #[cfg(feature = "shadow-dom")]
+                self.doc.rescope_stylesheets(child_id);
             }
         }
 
@@ -1192,135 +1264,146 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn process_added_subtree(&mut self, node_id: NodeId) {
-        self.doc.iter_subtree_mut(node_id, |node_id, doc| {
-            let node = &mut doc.nodes[node_id];
-            node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
-            node.insert_damage(ALL_DAMAGE);
+        // Shadow trees are in the document with their host: walk them too.
+        let in_shadow = self.in_shadow_tree(node_id);
+        self.doc
+            .iter_subtree_with_shadow_mut(node_id, in_shadow, |node_id, doc, in_shadow| {
+                let node = &mut doc.nodes[node_id];
+                node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
+                node.insert_damage(ALL_DAMAGE);
 
-            // If the node has an "id" attribute, store it in the ID map.
-            if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
-                doc.add_to_id_map(&id_attr, node_id);
-            }
-
-            let node = &mut doc.nodes[node_id];
-            let NodeData::Element(ref mut element) = node.data else {
-                return;
-            };
-
-            // Custom widgets replace the element's built-in tag-specific behaviour
-            #[cfg(feature = "custom-widget")]
-            let has_custom_widget = element.custom_widget_data().is_some();
-            #[cfg(not(feature = "custom-widget"))]
-            let has_custom_widget = false;
-
-            // Custom post-processing by element tag name
-            let tag = element.name.local.as_ref();
-            match tag {
-                "title" => self.title_node = Some(node_id),
-                "style" => {
-                    self.style_nodes.insert(node_id);
+                // If the node has an "id" attribute, store it in the ID map. Ids in shadow
+                // trees are scoped to their tree.
+                if !in_shadow {
+                    if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
+                        doc.add_to_id_map(&id_attr, node_id);
+                    }
                 }
-                _ if has_custom_widget => {}
-                "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
-                "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
-                "image" | "feImage" if cfg!(feature = "svg") && element.name.ns == ns!(svg) => {
-                    self.eager_op_queue.push(SpecialOp::LoadImage(node_id))
-                }
-                "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
-                "canvas" => self
-                    .eager_op_queue
-                    .push(SpecialOp::LoadCustomPaintSource(node_id)),
-                "button" | "fieldset" | "input" | "select" | "textarea" | "object" | "output" => {
-                    self.eager_op_queue
-                        .push(SpecialOp::ProcessButtonInput(node_id));
-                    self.form_nodes.insert(node_id);
-                }
-                _ => {}
-            }
 
-            #[cfg(feature = "autofocus")]
-            if node.is_focussable() {
-                if let NodeData::Element(ref element) = node.data {
-                    // `autofocus` is a boolean attribute, so presence alone enables it
-                    // (`<input autofocus>`). "false" is still ignored, because Dioxus
-                    // writes `autofocus: false` as the string "false".
-                    if let Some(value) = element.attr(local_name!("autofocus")) {
-                        if value != "false" {
-                            self.node_to_autofocus = Some(node_id);
+                let node = &mut doc.nodes[node_id];
+                let NodeData::Element(ref mut element) = node.data else {
+                    return;
+                };
+
+                // Custom widgets replace the element's built-in tag-specific behaviour
+                #[cfg(feature = "custom-widget")]
+                let has_custom_widget = element.custom_widget_data().is_some();
+                #[cfg(not(feature = "custom-widget"))]
+                let has_custom_widget = false;
+
+                // Custom post-processing by element tag name
+                let tag = element.name.local.as_ref();
+                match tag {
+                    "title" => self.title_node = Some(node_id),
+                    "style" => {
+                        self.style_nodes.insert(node_id);
+                    }
+                    _ if has_custom_widget => {}
+                    "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
+                    "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
+                    "image" | "feImage" if cfg!(feature = "svg") && element.name.ns == ns!(svg) => {
+                        self.eager_op_queue.push(SpecialOp::LoadImage(node_id))
+                    }
+                    "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
+                    "canvas" => self
+                        .eager_op_queue
+                        .push(SpecialOp::LoadCustomPaintSource(node_id)),
+                    "button" | "fieldset" | "input" | "select" | "textarea" | "object"
+                    | "output" => {
+                        self.eager_op_queue
+                            .push(SpecialOp::ProcessButtonInput(node_id));
+                        self.form_nodes.insert(node_id);
+                    }
+                    _ => {}
+                }
+
+                #[cfg(feature = "autofocus")]
+                if node.is_focussable() {
+                    if let NodeData::Element(ref element) = node.data {
+                        // `autofocus` is a boolean attribute, so presence alone enables it
+                        // (`<input autofocus>`). "false" is still ignored, because Dioxus
+                        // writes `autofocus: false` as the string "false".
+                        if let Some(value) = element.attr(local_name!("autofocus")) {
+                            if value != "false" {
+                                self.node_to_autofocus = Some(node_id);
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
 
         self.flush_eager_ops();
     }
 
     fn process_removed_subtree(&mut self, node_id: NodeId) {
-        self.doc.iter_subtree_mut(node_id, |node_id, doc| {
-            doc.reset_node_scroll_state(node_id);
-            doc.nodes[node_id]
-                .flags
-                .set(NodeFlags::IS_IN_DOCUMENT, false);
+        let in_shadow = self.in_shadow_tree(node_id);
+        self.doc
+            .iter_subtree_with_shadow_mut(node_id, in_shadow, |node_id, doc, in_shadow| {
+                doc.reset_node_scroll_state(node_id);
+                doc.nodes[node_id]
+                    .flags
+                    .set(NodeFlags::IS_IN_DOCUMENT, false);
 
-            // Clear any interaction state that references this node, running
-            // the usual teardown steps (unhover/unactive the surviving
-            // ancestor chain, IME disable on blur of a focused input).
-            doc.clear_interaction_state_for_removed_node(node_id);
+                // Clear any interaction state that references this node, running
+                // the usual teardown steps (unhover/unactive the surviving
+                // ancestor chain, IME disable on blur of a focused input).
+                doc.clear_interaction_state_for_removed_node(node_id);
 
-            let node = &mut doc.nodes[node_id];
+                let node = &mut doc.nodes[node_id];
 
-            // Clear the text selection if one of its endpoints references this node.
-            // This prevents stale selection endpoint references.
-            if doc.text_selection.anchor.node_or_parent == Some(node_id)
-                || doc.text_selection.focus.node_or_parent == Some(node_id)
-            {
-                doc.text_selection.clear();
-            }
-
-            // Remove any snapshot for this node to prevent stale snapshot references
-            // during style invalidation.
-            if node.has_snapshot() {
-                let opaque_id = node.opaque();
-                doc.snapshots.remove(&opaque_id);
-                node.set_has_snapshot(false);
-            }
-
-            // If the node has an "id" attribute remove it from the ID map.
-            if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
-                doc.remove_from_id_map(&id_attr, node_id);
-            }
-
-            let node = &mut doc.nodes[node_id];
-            let NodeData::Element(ref mut element) = node.data else {
-                return;
-            };
-
-            match &element.special_data {
-                SpecialElementData::SubDocument(_) => {
-                    self.eager_op_queue
-                        .push(SpecialOp::UnloadSubDocument(node_id));
+                // Clear the text selection if one of its endpoints references this node.
+                // This prevents stale selection endpoint references.
+                if doc.text_selection.anchor.node_or_parent == Some(node_id)
+                    || doc.text_selection.focus.node_or_parent == Some(node_id)
+                {
+                    doc.text_selection.clear();
                 }
-                #[cfg(feature = "custom-widget")]
-                SpecialElementData::CustomWidget(_) => {
-                    self.eager_op_queue
-                        .push(SpecialOp::UnloadCustomWidget(node_id));
+
+                // Remove any snapshot for this node to prevent stale snapshot references
+                // during style invalidation.
+                if node.has_snapshot() {
+                    let opaque_id = node.opaque();
+                    doc.snapshots.remove(&opaque_id);
+                    node.set_has_snapshot(false);
                 }
-                SpecialElementData::Stylesheet(_) => self
-                    .eager_op_queue
-                    .push(SpecialOp::UnloadStylesheet(node_id)),
-                SpecialElementData::Image(_) => {}
-                SpecialElementData::Canvas(_) => {
-                    self.recompute_is_animating = true;
+
+                // If the node has an "id" attribute remove it from the ID map.
+                if !in_shadow {
+                    if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
+                        doc.remove_from_id_map(&id_attr, node_id);
+                    }
                 }
-                SpecialElementData::TableRoot(_) => {}
-                SpecialElementData::TextInput(_) => {}
-                SpecialElementData::CheckboxInput(_) => {}
-                #[cfg(feature = "file-input")]
-                SpecialElementData::FileInput(_) => {}
-                SpecialElementData::None => {}
-            }
-        });
+
+                let node = &mut doc.nodes[node_id];
+                let NodeData::Element(ref mut element) = node.data else {
+                    return;
+                };
+
+                match &element.special_data {
+                    SpecialElementData::SubDocument(_) => {
+                        self.eager_op_queue
+                            .push(SpecialOp::UnloadSubDocument(node_id));
+                    }
+                    #[cfg(feature = "custom-widget")]
+                    SpecialElementData::CustomWidget(_) => {
+                        self.eager_op_queue
+                            .push(SpecialOp::UnloadCustomWidget(node_id));
+                    }
+                    SpecialElementData::Stylesheet(_) => self
+                        .eager_op_queue
+                        .push(SpecialOp::UnloadStylesheet(node_id)),
+                    SpecialElementData::Image(_) => {}
+                    SpecialElementData::Canvas(_) => {
+                        self.recompute_is_animating = true;
+                    }
+                    SpecialElementData::TableRoot(_) => {}
+                    SpecialElementData::TextInput(_) => {}
+                    SpecialElementData::CheckboxInput(_) => {}
+                    #[cfg(feature = "file-input")]
+                    SpecialElementData::FileInput(_) => {}
+                    SpecialElementData::None => {}
+                }
+            });
 
         self.flush_eager_ops();
     }
@@ -1417,6 +1500,10 @@ impl<'doc> DocumentMutator<'doc> {
             }
         };
 
+        #[cfg(feature = "shadow-dom")]
+        if self.doc.shadow_unregister_stylesheet(node_id) {
+            return;
+        }
         let guard = self.doc.guard.read();
         self.doc.stylist.remove_stylesheet(stylesheet, &guard);
         self.doc

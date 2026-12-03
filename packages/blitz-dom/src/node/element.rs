@@ -433,6 +433,11 @@ impl ElementData {
             .map(|attr| parse_classes(&attr.value))
             .unwrap_or_default();
 
+        // `:defined` holds for every element that is not a custom element.
+        #[cfg(feature = "shadow-dom")]
+        let element_state = crate::shadow::initial_defined_state(&name);
+        #[cfg(not(feature = "shadow-dom"))]
+        let element_state = ElementState::empty();
         let mut data = ElementData {
             name,
             id: id_attr_atom,
@@ -451,7 +456,7 @@ impl ElementData {
             stylo_element_data: Default::default(),
             selector_flags: Cell::new(ElementSelectorFlags::empty()),
             guard: None,
-            element_state: ElementState::empty(),
+            element_state,
             has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
             dirty_descendants: AtomicBool::new(true),

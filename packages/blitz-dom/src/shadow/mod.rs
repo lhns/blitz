@@ -1,0 +1,681 @@
+//! Shadow DOM: shadow roots, slot assignment, per-root style scoping and constructable
+//! stylesheets (feature `shadow-dom`).
+//!
+//! `Node::children` is never rewritten: it stays the light tree, so the DOM APIs keep their
+//! semantics. The composed (flat) tree is a view, read through [`Node::composed_children`]:
+//! a host yields its shadow root's children, a `<slot>` its assigned nodes (its own children
+//! when nothing is assigned). Style traversal, box construction, layout, paint and hit
+//! testing walk that view. Every tree walk picks one of three trees:
+//! - composed: rendering and the event path;
+//! - light: DOM APIs within one tree (a shadow root's subtree is its own scope);
+//! - light plus shadow: document bookkeeping (in-document flag, stylesheet loads, freeing).
+//!
+//! A shadow root is an element-kind node named `shadow-root` with
+//! [`NodeFlags::IS_SHADOW_ROOT`]: its `parent` is its host, but it is not among the host's
+//! `children`, it is never an element for Stylo, and its dirty and damage bits are
+//! transparent (marks go to the host).
+//!
+//! Shadow state lives out of line in [`ShadowData`] (one pointer per node).
+
+mod host_context;
+mod styles;
+#[cfg(test)]
+mod tests;
+
+use blitz_traits::node_id::NodeId;
+use markup5ever::{LocalName, QualName, local_name, ns};
+use style::Atom;
+use style::author_styles::AuthorStyles;
+use style::invalidation::element::restyle_hints::RestyleHint;
+use style::stylesheets::DocumentStyleSheet;
+use style_dom::ElementState;
+use thin_vec::ThinVec;
+
+use crate::layout::damage::ALL_DAMAGE;
+use crate::node::{NodeData, NodeFlags};
+use crate::{BaseDocument, DocumentMutator, ElementData, Node};
+
+pub(crate) use host_context::rewrite_host_context;
+pub(crate) use styles::ShadowSheets;
+pub use styles::{SheetId, SheetScope};
+
+/// The `mode` of a shadow root. Recorded and readable; enforcing `closed` is the embedder's job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowRootMode {
+    Open,
+    Closed,
+}
+
+/// Errors of the shadow DOM API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowError {
+    /// The node is not an element (or is itself a shadow root).
+    NotAnElement,
+    /// The element already hosts a shadow root.
+    AlreadyHasShadowRoot,
+    /// The node is not a shadow root.
+    NotAShadowRoot,
+    /// The sheet id is unknown or was released.
+    UnknownSheet,
+    /// Too many constructed sheets are alive.
+    TooManySheets,
+}
+
+impl std::fmt::Display for ShadowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::NotAnElement => "not an element",
+            Self::AlreadyHasShadowRoot => "element already hosts a shadow root",
+            Self::NotAShadowRoot => "not a shadow root",
+            Self::UnknownSheet => "unknown or released stylesheet",
+            Self::TooManySheets => "too many constructed stylesheets",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for ShadowError {}
+
+/// Per-node shadow state, boxed on [`Node::shadow`] only for nodes that need it.
+#[derive(Default)]
+pub struct ShadowData {
+    /// On a host: its shadow root.
+    pub(crate) shadow_root: Option<NodeId>,
+    /// On a slot: the light nodes assigned to it, in tree order.
+    pub(crate) assigned_nodes: ThinVec<NodeId>,
+    /// On a light child of a host: the slot it is assigned to.
+    pub(crate) assigned_slot: Option<NodeId>,
+    /// The element's custom states (`:state()`).
+    pub(crate) custom_states: ThinVec<Atom>,
+    /// On a shadow root: its mode and scoped styles.
+    pub(crate) root: Option<Box<ShadowRootData>>,
+}
+
+/// A shadow root's own data.
+pub(crate) struct ShadowRootData {
+    pub(crate) mode: ShadowRootMode,
+    /// Stylo's view of this root's sheets and their cascade data.
+    pub(crate) styles: AuthorStyles<DocumentStyleSheet>,
+    /// Sheets of `<style>`/`<link>` owners in this tree (cascade in tree order).
+    pub(crate) tree_sheets: Vec<(NodeId, DocumentStyleSheet)>,
+    /// Adopted constructed sheets (cascade after the tree's sheets).
+    pub(crate) adopted: Vec<SheetId>,
+    /// Slots that had assigned nodes after the last assignment, to clear the ones that left.
+    pub(crate) assigned_slots: Vec<NodeId>,
+}
+
+/// Document-level shadow state.
+#[derive(Default)]
+pub(crate) struct ShadowDocState {
+    /// Hosts whose slot assignment must be recomputed before styling.
+    pub(crate) dirty_hosts: Vec<NodeId>,
+    /// Shadow roots whose sheet list changed.
+    pub(crate) dirty_roots: Vec<NodeId>,
+    /// Slots whose assigned nodes changed since the last `take_slot_changes`.
+    pub(crate) slot_changes: Vec<NodeId>,
+    /// Constructed sheets, adoption and `<style>` interning.
+    pub(crate) sheets: ShadowSheets,
+}
+
+impl Node {
+    #[inline]
+    pub(crate) fn shadow_root_id(&self) -> Option<NodeId> {
+        self.shadow.as_ref().and_then(|s| s.shadow_root)
+    }
+
+    #[inline]
+    pub(crate) fn assigned_slot_id(&self) -> Option<NodeId> {
+        self.shadow.as_ref().and_then(|s| s.assigned_slot)
+    }
+
+    #[inline]
+    pub(crate) fn root_data(&self) -> Option<&ShadowRootData> {
+        self.shadow.as_ref().and_then(|s| s.root.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn root_data_mut(&mut self) -> Option<&mut ShadowRootData> {
+        self.shadow.as_mut().and_then(|s| s.root.as_deref_mut())
+    }
+
+    #[inline]
+    pub(crate) fn shadow_mut(&mut self) -> &mut ShadowData {
+        self.shadow.get_or_insert_with(Default::default)
+    }
+
+    /// Whether this is an HTML `<slot>` element.
+    pub fn is_slot(&self) -> bool {
+        matches!(&self.data, NodeData::Element(el)
+            if el.name.local == local_name!("slot") && el.name.ns == ns!(html))
+    }
+
+    /// The nearest shadow root among the ancestors (None in the document tree).
+    pub(crate) fn containing_shadow_root_id(&self) -> Option<NodeId> {
+        if self.tree().shadow_root_count() == 0 {
+            return None;
+        }
+        let mut current = self.parent;
+        while let Some(id) = current {
+            let node = self.with(id);
+            if node.flags.is_shadow_root() {
+                return Some(id);
+            }
+            current = node.parent;
+        }
+        None
+    }
+
+    /// The custom states of this element.
+    pub fn custom_states(&self) -> &[Atom] {
+        self.shadow
+            .as_ref()
+            .map_or(&[][..], |s| s.custom_states.as_slice())
+    }
+}
+
+/// Whether `name` is a valid custom element name (enough for `:defined`: it has a hyphen
+/// and starts with a lowercase ASCII letter).
+pub(crate) fn is_custom_element_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase()) && name.contains('-')
+}
+
+/// The `:defined` state of a new element: every element that is not a custom element.
+pub(crate) fn initial_defined_state(name: &QualName) -> ElementState {
+    if name.ns == ns!(html) && is_custom_element_name(&name.local) {
+        ElementState::empty()
+    } else {
+        ElementState::DEFINED
+    }
+}
+
+/// Reads.
+impl BaseDocument {
+    /// The shadow root attached to `host`.
+    pub fn shadow_root_of(&self, host: NodeId) -> Option<NodeId> {
+        self.get_node(host)?.shadow_root_id()
+    }
+
+    /// The host of the shadow root `root`.
+    pub fn shadow_host_of(&self, root: NodeId) -> Option<NodeId> {
+        let node = self.get_node(root)?;
+        node.flags.is_shadow_root().then_some(node.parent?)
+    }
+
+    /// The mode `root` was attached with.
+    pub fn shadow_root_mode(&self, root: NodeId) -> Option<ShadowRootMode> {
+        Some(self.get_node(root)?.root_data()?.mode)
+    }
+
+    /// Whether `id` is a shadow root.
+    pub fn is_shadow_root(&self, id: NodeId) -> bool {
+        self.get_node(id).is_some_and(|n| n.flags.is_shadow_root())
+    }
+
+    /// The shadow root whose tree contains `id` (None in the document tree).
+    pub fn containing_shadow_root(&self, id: NodeId) -> Option<NodeId> {
+        self.get_node(id)?.containing_shadow_root_id()
+    }
+
+    /// Children of `id` in the composed tree (see [`Node::composed_children`]).
+    pub fn composed_children(&self, id: NodeId) -> &[NodeId] {
+        self.nodes[id].composed_children()
+    }
+
+    /// The parent of `id` on the event path: a shadow root's child goes to the root, a root
+    /// to its host, a light child of a host to its assigned slot (None when unassigned),
+    /// any other node to its parent.
+    pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
+        let node = self.get_node(id)?;
+        let parent_id = node.parent?;
+        let parent = &self.nodes[parent_id];
+        if !node.flags.is_shadow_root() && parent.shadow_root_id().is_some() {
+            return node.assigned_slot_id();
+        }
+        Some(parent_id)
+    }
+
+    /// The slot `node` is assigned to.
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        self.get_node(node)?.assigned_slot_id()
+    }
+
+    /// The nodes assigned to `slot`; with `flatten`, nested slots are replaced by their own
+    /// assigned nodes (or their fallback children), as `assignedNodes({ flatten: true })`.
+    pub fn assigned_nodes(&self, slot: NodeId, flatten: bool) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let Some(node) = self.get_node(slot) else {
+            return out;
+        };
+        let assigned = node
+            .shadow
+            .as_ref()
+            .map_or(&[][..], |s| &s.assigned_nodes[..]);
+        if !flatten {
+            out.extend_from_slice(assigned);
+            return out;
+        }
+        self.flatten_slot_into(slot, &mut out);
+        out
+    }
+
+    fn flatten_slot_into(&self, slot: NodeId, out: &mut Vec<NodeId>) {
+        let node = &self.nodes[slot];
+        let assigned = node
+            .shadow
+            .as_ref()
+            .map_or(&[][..], |s| &s.assigned_nodes[..]);
+        let list: &[NodeId] = if assigned.is_empty() && node.containing_shadow_root_id().is_some() {
+            &node.children
+        } else {
+            assigned
+        };
+        for &id in list {
+            let child = &self.nodes[id];
+            if child.is_slot() && child.containing_shadow_root_id().is_some() {
+                self.flatten_slot_into(id, out);
+            } else if matches!(child.data, NodeData::Element(_) | NodeData::Text(_)) {
+                out.push(id);
+            }
+        }
+    }
+
+    /// Slots whose assigned nodes changed since the last call (for `slotchange`).
+    pub fn take_slot_changes(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.shadow.slot_changes)
+    }
+
+    /// The first element with id `id` in the tree of `scope` (a shadow root), in tree order.
+    /// Ids inside shadow trees are not in the document's id map.
+    pub fn get_element_by_id_in(&self, scope: NodeId, id: &str) -> Option<NodeId> {
+        let mut stack: Vec<NodeId> = self.nodes[scope].children.iter().rev().copied().collect();
+        while let Some(node_id) = stack.pop() {
+            let node = &self.nodes[node_id];
+            if node.attr(local_name!("id")) == Some(id) {
+                return Some(node_id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        None
+    }
+
+    /// Whether the element matches `:defined`.
+    pub fn is_defined(&self, node: NodeId) -> bool {
+        self.get_node(node)
+            .and_then(|n| n.element_data())
+            .is_some_and(|el| el.element_state.contains(ElementState::DEFINED))
+    }
+
+    /// Whether the element has the custom state `name`.
+    pub fn has_custom_state(&self, node: NodeId, name: &str) -> bool {
+        self.get_node(node)
+            .is_some_and(|n| n.custom_states().iter().any(|s| &**s == name))
+    }
+}
+
+/// Tree mutations.
+impl DocumentMutator<'_> {
+    /// Attaches a shadow root to `host` and returns it. The host's children become its light
+    /// tree, rendered only where slots take them.
+    pub fn attach_shadow(
+        &mut self,
+        host: NodeId,
+        mode: ShadowRootMode,
+    ) -> Result<NodeId, ShadowError> {
+        let host_node = &self.doc.nodes[host];
+        if !matches!(host_node.data, NodeData::Element(_)) || host_node.flags.is_shadow_root() {
+            return Err(ShadowError::NotAnElement);
+        }
+        if host_node.shadow_root_id().is_some() {
+            return Err(ShadowError::AlreadyHasShadowRoot);
+        }
+        let in_document = host_node.flags.is_in_document();
+
+        let name = QualName::new(None, ns!(html), LocalName::from("shadow-root"));
+        let root = self
+            .doc
+            .create_node(NodeData::Element(Box::new(ElementData::new(
+                name,
+                Vec::new(),
+            ))));
+        {
+            let node = &mut self.doc.nodes[root];
+            node.parent = Some(host);
+            node.flags.insert(NodeFlags::IS_SHADOW_ROOT);
+            if in_document {
+                node.flags.insert(NodeFlags::IS_IN_DOCUMENT);
+            }
+            node.shadow_mut().root = Some(Box::new(ShadowRootData {
+                mode,
+                styles: AuthorStyles::new(),
+                tree_sheets: Vec::new(),
+                adopted: Vec::new(),
+                assigned_slots: Vec::new(),
+            }));
+        }
+        self.doc.nodes.add_shadow_root();
+        self.doc.nodes[host].shadow_mut().shadow_root = Some(root);
+
+        // The host now renders its shadow tree: rebuild its boxes and restyle its light
+        // children, whose flat-tree parent changed.
+        self.doc.shadow.dirty_hosts.push(host);
+        let host_node = &mut self.doc.nodes[host];
+        host_node.insert_damage(ALL_DAMAGE);
+        host_node.set_restyle_hint(RestyleHint::restyle_subtree());
+        host_node.mark_ancestors_dirty();
+        self.note_mutation(in_document);
+        Ok(root)
+    }
+
+    /// Marks a custom element defined or not (`:defined`).
+    pub fn set_defined(&mut self, node: NodeId, defined: bool) {
+        let Some(el) = self.doc.nodes[node].element_data() else {
+            return;
+        };
+        if el.element_state.contains(ElementState::DEFINED) == defined {
+            return;
+        }
+        let in_document = self.doc.nodes[node].flags.is_in_document();
+        if in_document {
+            self.doc.snapshot_node_state_only(node);
+        }
+        let node_ref = &mut self.doc.nodes[node];
+        if let Some(el) = node_ref.element_data_mut() {
+            el.element_state.set(ElementState::DEFINED, defined);
+        }
+        node_ref.set_restyle_hint(RestyleHint::restyle_subtree());
+        self.note_mutation(in_document);
+    }
+
+    /// Adds or removes the custom state `name` (`:state(name)`).
+    pub fn set_custom_state(&mut self, node: NodeId, name: &str, on: bool) {
+        if !self.doc.nodes[node].is_element() {
+            return;
+        }
+        let has = self.doc.has_custom_state(node, name);
+        if has == on {
+            return;
+        }
+        let node_ref = &mut self.doc.nodes[node];
+        let states = &mut node_ref.shadow_mut().custom_states;
+        if on {
+            states.push(Atom::from(name));
+        } else {
+            states.retain(|s| &**s != name);
+        }
+        self.restyle_for_state_change(node);
+    }
+
+    /// Removes every custom state of `node`.
+    pub fn clear_custom_states(&mut self, node: NodeId) {
+        let Some(shadow) = self.doc.nodes[node].shadow.as_mut() else {
+            return;
+        };
+        if shadow.custom_states.is_empty() {
+            return;
+        }
+        shadow.custom_states.clear();
+        self.restyle_for_state_change(node);
+    }
+
+    /// Servo snapshots don't record custom states, so a change restyles the element's
+    /// composed subtree (which also covers `:host(:state(x))` rules on a host).
+    fn restyle_for_state_change(&mut self, node: NodeId) {
+        let in_document = self.doc.nodes[node].flags.is_in_document();
+        self.doc.nodes[node].set_restyle_hint(RestyleHint::restyle_subtree());
+        self.note_mutation(in_document);
+    }
+
+    pub(crate) fn note_mutation(&mut self, in_document: bool) {
+        if in_document {
+            self.set_mutations_occurred();
+        }
+    }
+}
+
+/// Bookkeeping hooks called by the mutator and the document.
+impl BaseDocument {
+    #[inline]
+    pub(crate) fn has_shadow_roots(&self) -> bool {
+        self.nodes.shadow_root_count() > 0
+    }
+
+    fn mark_host_dirty(&mut self, host: NodeId) {
+        if !self.shadow.dirty_hosts.contains(&host) {
+            self.shadow.dirty_hosts.push(host);
+        }
+    }
+
+    /// The child list of `parent` changed by inserting or removing the subtree `subtree`.
+    pub(crate) fn shadow_note_child_list_change(&mut self, parent: NodeId, subtree: NodeId) {
+        if !self.has_shadow_roots() {
+            return;
+        }
+        let parent_node = &self.nodes[parent];
+        let is_host = parent_node.shadow_root_id().is_some();
+        let root = if parent_node.flags.is_shadow_root() {
+            Some(parent)
+        } else {
+            parent_node.containing_shadow_root_id()
+        };
+        if is_host {
+            // A light child of a host came or went.
+            self.mark_host_dirty(parent);
+        }
+        if let Some(root) = root {
+            if self.subtree_has_slot(subtree) {
+                let host = self.nodes[root].parent.unwrap();
+                self.mark_host_dirty(host);
+            }
+        }
+    }
+
+    /// `remove_and_drop_all_children` emptied `parent`.
+    pub(crate) fn shadow_note_children_cleared(&mut self, parent: NodeId, had_slot: bool) {
+        if !self.has_shadow_roots() {
+            return;
+        }
+        let parent_node = &self.nodes[parent];
+        let is_host = parent_node.shadow_root_id().is_some();
+        let root = if parent_node.flags.is_shadow_root() {
+            Some(parent)
+        } else {
+            parent_node.containing_shadow_root_id()
+        };
+        if is_host {
+            self.mark_host_dirty(parent);
+        }
+        if had_slot {
+            if let Some(root) = root {
+                let host = self.nodes[root].parent.unwrap();
+                self.mark_host_dirty(host);
+            }
+        }
+    }
+
+    pub(crate) fn subtree_has_slot(&self, subtree: NodeId) -> bool {
+        let mut stack = vec![subtree];
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            if node.is_slot() {
+                return true;
+            }
+            stack.extend(node.children.iter().copied());
+        }
+        false
+    }
+
+    /// An attribute of `node` changed: `slot` on a host's child or `name` on a slot changes
+    /// the assignment.
+    pub(crate) fn shadow_note_attribute_change(&mut self, node: NodeId, attr: &LocalName) {
+        if !self.has_shadow_roots() {
+            return;
+        }
+        if *attr == local_name!("slot") {
+            if let Some(parent) = self.nodes[node].parent {
+                if self.nodes[parent].shadow_root_id().is_some() {
+                    self.mark_host_dirty(parent);
+                }
+            }
+        } else if *attr == local_name!("name") && self.nodes[node].is_slot() {
+            if let Some(root) = self.nodes[node].containing_shadow_root_id() {
+                let host = self.nodes[root].parent.unwrap();
+                self.mark_host_dirty(host);
+            }
+        }
+    }
+
+    /// Brings slot assignment and shadow roots' styles up to date (done before styling;
+    /// call it to read `assigned_nodes`/`assigned_slot` right after mutations).
+    pub fn flush_shadow_state(&mut self) {
+        self.flush_slot_assignment();
+        self.flush_shadow_styles();
+    }
+
+    /// Recomputes the slot assignment of every dirty host (before styling).
+    pub(crate) fn flush_slot_assignment(&mut self) {
+        while let Some(host) = self.shadow.dirty_hosts.pop() {
+            if self
+                .get_node(host)
+                .is_some_and(|n| n.shadow_root_id().is_some())
+            {
+                self.assign_slots(host);
+            }
+        }
+    }
+
+    /// Recomputes the assignment of `host`'s light children to the slots of its shadow tree.
+    fn assign_slots(&mut self, host: NodeId) {
+        let root = self.nodes[host].shadow_root_id().unwrap();
+
+        // Slots of the shadow tree in tree order, first per name.
+        let mut slots: Vec<(NodeId, String)> = Vec::new();
+        let mut stack: Vec<NodeId> = self.nodes[root].children.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            if node.is_slot() {
+                let name = node.attr(local_name!("name")).unwrap_or_default();
+                if !slots.iter().any(|(_, n)| n == name) {
+                    slots.push((id, name.to_string()));
+                }
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+
+        let mut assignment: Vec<(NodeId, ThinVec<NodeId>)> =
+            slots.iter().map(|(id, _)| (*id, ThinVec::new())).collect();
+        let light = std::mem::take(&mut self.nodes[host].children);
+        for &child in light.iter() {
+            let node = &self.nodes[child];
+            let wanted = match &node.data {
+                NodeData::Element(_) => node.attr(local_name!("slot")).unwrap_or_default(),
+                NodeData::Text(_) => "",
+                _ => continue,
+            };
+            let slot = slots.iter().position(|(_, name)| name == wanted);
+            let new_slot = slot.map(|i| {
+                assignment[i].1.push(child);
+                assignment[i].0
+            });
+            let node = &mut self.nodes[child];
+            if node.assigned_slot_id() != new_slot {
+                if new_slot.is_some() || node.shadow.is_some() {
+                    node.shadow_mut().assigned_slot = new_slot;
+                }
+                // Its flat-tree parent changed: restyle and rebuild it.
+                node.set_restyle_hint(RestyleHint::restyle_subtree());
+                node.insert_damage(ALL_DAMAGE);
+            }
+        }
+        self.nodes[host].children = light;
+
+        // Clear slots that had nodes but are no longer slots of this tree.
+        let previous =
+            std::mem::take(&mut self.nodes[root].root_data_mut().unwrap().assigned_slots);
+        for old in previous {
+            if assignment.iter().any(|(id, _)| *id == old) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get_mut(old) {
+                if let Some(shadow) = node.shadow.as_mut() {
+                    if !shadow.assigned_nodes.is_empty() {
+                        let gone = std::mem::take(&mut shadow.assigned_nodes);
+                        self.unassign_stale(old, &gone);
+                        self.record_slot_change(old);
+                    }
+                }
+            }
+        }
+
+        let mut now_assigned = Vec::new();
+        let mut changed = false;
+        for (slot, nodes) in assignment {
+            let node = &mut self.nodes[slot];
+            let current = node
+                .shadow
+                .as_ref()
+                .map_or(&[][..], |s| &s.assigned_nodes[..]);
+            if current != &nodes[..] {
+                let old = std::mem::replace(&mut node.shadow_mut().assigned_nodes, nodes);
+                self.unassign_stale(slot, &old);
+                let node = &mut self.nodes[slot];
+                node.insert_damage(ALL_DAMAGE);
+                node.set_restyle_hint(RestyleHint::restyle_subtree());
+                self.record_slot_change(slot);
+                changed = true;
+            }
+            if self.nodes[slot]
+                .shadow
+                .as_ref()
+                .is_some_and(|s| !s.assigned_nodes.is_empty())
+            {
+                now_assigned.push(slot);
+            }
+        }
+        self.nodes[root].root_data_mut().unwrap().assigned_slots = now_assigned;
+        if changed {
+            self.nodes[host].insert_damage(ALL_DAMAGE);
+        }
+    }
+
+    /// Nodes that were assigned to `slot` and still point at it but no longer belong to
+    /// its list (they left the host) become unassigned.
+    fn unassign_stale(&mut self, slot: NodeId, old: &[NodeId]) {
+        for &id in old {
+            let still_listed = self.nodes[slot]
+                .shadow
+                .as_ref()
+                .is_some_and(|s| s.assigned_nodes.contains(&id));
+            if let Some(node) = self.nodes.get_mut(id) {
+                if !still_listed && node.assigned_slot_id() == Some(slot) {
+                    node.shadow_mut().assigned_slot = None;
+                }
+            }
+        }
+    }
+
+    fn record_slot_change(&mut self, slot: NodeId) {
+        if !self.shadow.slot_changes.contains(&slot) {
+            self.shadow.slot_changes.push(slot);
+        }
+    }
+
+    /// `node` is being freed: drop its shadow root's subtree and forget document-level
+    /// state that refers to it.
+    pub(crate) fn shadow_forget_dropped_node(
+        &mut self,
+        node_id: NodeId,
+        node: &mut Node,
+        on_drop: &mut dyn FnMut(NodeId),
+    ) {
+        self.forget_stylesheet_owner(node_id);
+        let Some(shadow) = node.shadow.take() else {
+            return;
+        };
+        if let Some(root) = shadow.shadow_root {
+            self.drop_node_ignoring_parent_with(root, on_drop);
+        }
+        if let Some(root_data) = shadow.root {
+            self.forget_shadow_root(node_id, *root_data);
+        }
+    }
+}

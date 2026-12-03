@@ -43,6 +43,9 @@ parallel-construct = []
 log-phase-times = ["debug_timer/enable"]
 # Report DOM mutations to a `DevtoolsProvider` (e.g. for a remote inspector)
 devtools = []
+# Shadow DOM: shadow roots, slots, per-root style scoping, constructable stylesheets
+# (see src/shadow/mod.rs). Off by default; without it nothing changes.
+shadow-dom = []
 
 [dependencies]
 # Blitz dependencies

@@ -438,6 +438,10 @@ pub struct BaseDocument {
     pub(crate) devtools_title: Option<String>,
     /// Reusable buffers for document-wide passes.
     pub(crate) scratch: DocumentScratch,
+
+    /// Shadow DOM state: dirty hosts and roots, slot changes, constructed sheets.
+    #[cfg(feature = "shadow-dom")]
+    pub(crate) shadow: crate::shadow::ShadowDocState,
 }
 
 /// Buffers reused across runs of document-wide passes to avoid reallocating
@@ -601,6 +605,8 @@ impl BaseDocument {
             wheel_gesture: WheelGesture::default(),
             text_selection: TextSelection::default(),
             scratch: DocumentScratch::default(),
+            #[cfg(feature = "shadow-dom")]
+            shadow: Default::default(),
         };
 
         // Initialise document with root Document node
@@ -1222,7 +1228,8 @@ impl BaseDocument {
             let mut maybe_id = Some(node_id);
             while let Some(node) = maybe_id.and_then(|id| self.get_node(id)) {
                 let id = node.id;
-                maybe_id = node.parent;
+                // The flat tree, as `node_element_ancestors` set it.
+                maybe_id = node.flat_parent_id();
                 if node.flags.is_in_document() {
                     self.snapshot_node_and(id, ElementState::FOCUS_WITHIN, |node| {
                         node.remove_focus_within()
@@ -1260,6 +1267,22 @@ impl BaseDocument {
         self.scrollbar_activity.remove(&node_id);
     }
 
+    /// Damages the node that owns the boxes of `id`: `id`, or its host when `id` is a
+    /// shadow root (which carries no style data).
+    pub(crate) fn insert_damage_box_owner(
+        &mut self,
+        id: NodeId,
+        damage: style::selector_parser::RestyleDamage,
+    ) {
+        #[cfg(feature = "shadow-dom")]
+        let id = if self.nodes[id].flags.is_shadow_root() {
+            self.nodes[id].parent.unwrap_or(id)
+        } else {
+            id
+        };
+        self.nodes[id].insert_damage(damage);
+    }
+
     pub(crate) fn drop_node_ignoring_parent(&mut self, node_id: NodeId) -> Option<Node> {
         self.drop_node_ignoring_parent_with(node_id, &mut |_| {})
     }
@@ -1290,6 +1313,10 @@ impl BaseDocument {
             for &anon_id in &node.anonymous_blocks {
                 self.deallocate_anonymous_block(anon_id);
             }
+
+            // A host's shadow tree goes with it.
+            #[cfg(feature = "shadow-dom")]
+            self.shadow_forget_dropped_node(node_id, node, on_drop);
         }
         node
     }
@@ -1439,6 +1466,13 @@ impl BaseDocument {
         // The document parser already supplies the style element's text.
         // HTML raw text and XML CDATA must retain literal entity spellings.
         let css = self.nodes[target_id].text_content();
+        // A `<style>` in a shadow tree shares the sheet of a live one with the same text.
+        #[cfg(feature = "shadow-dom")]
+        if self.style_uses_interning(target_id) {
+            let sheet = self.interned_style_sheet(target_id, &css);
+            self.add_stylesheet_for_node(sheet, target_id);
+            return;
+        }
         let sheet = self.make_stylesheet(&css, Origin::Author);
         self.add_stylesheet_for_node(sheet, target_id);
     }
@@ -1476,8 +1510,14 @@ impl BaseDocument {
     }
 
     pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
+        let css = css.as_ref();
+        // Stylo drops rules using `:host-context()`, so rewrite it first.
+        #[cfg(feature = "shadow-dom")]
+        let rewritten = crate::shadow::rewrite_host_context(css);
+        #[cfg(feature = "shadow-dom")]
+        let css = rewritten.as_deref().unwrap_or(css);
         let data = Stylesheet::from_str(
-            css.as_ref(),
+            css,
             self.url.url_extra_data(),
             origin,
             ServoArc::new(self.guard.wrap(MediaList::empty())),
@@ -1505,6 +1545,11 @@ impl BaseDocument {
     }
 
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
+        // Sheets of owners in a shadow tree are scoped to its root, never to the document.
+        #[cfg(feature = "shadow-dom")]
+        if self.shadow_register_stylesheet(node_id, &stylesheet) {
+            return;
+        }
         let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
         self.stylesheet_generation += 1;
 
@@ -1534,6 +1579,9 @@ impl BaseDocument {
             .range((Bound::Excluded(node_id), Bound::Unbounded))
             .next()
             .map(|(_, sheet)| sheet);
+        // The document's adopted sheets cascade after its own sheets.
+        #[cfg(feature = "shadow-dom")]
+        let insertion_point = insertion_point.or(self.shadow.sheets.doc_applied.first());
 
         if let Some(insertion_point) = insertion_point {
             self.stylist.insert_stylesheet_before(
@@ -1858,6 +1906,11 @@ impl BaseDocument {
     /// Returns whether any style rule depends on any of the given [`ElementState`] bits.
     /// If not, changing those bits cannot affect styling and snapshotting can be skipped.
     pub fn style_depends_on_state(&self, state: ElementState) -> bool {
+        // Rules in shadow roots (`:host(:hover)`) are not in the document's cascade data.
+        #[cfg(feature = "shadow-dom")]
+        if self.has_shadow_roots() {
+            return true;
+        }
         self.stylist.iter_origins().any(|(data, _)| {
             data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
         })
@@ -2633,6 +2686,8 @@ impl BaseDocument {
         if !origins.is_empty() {
             self.stylist.force_stylesheet_origins_dirty(origins);
         }
+        #[cfg(feature = "shadow-dom")]
+        self.restyle_shadow_roots_for_device_change();
 
         // Styles that resolve viewport units (vw/vh/etc) still need recomputing
         // when the viewport size changes, even if no media query results

@@ -1,17 +1,20 @@
 use blitz_traits::node_id::NodeId;
 use std::cmp::Ordering;
 
-use crate::{BaseDocument, Node};
+use thin_vec::ThinVec;
 
+use crate::{BaseDocument, Node, NodeTree};
+
+/// Calls `$cb` with the `::before`, composed children and `::after` of `$node_id` in
+/// `$nodes` (a `NodeTree`), with the child list taken out of the tree meanwhile.
 macro_rules! iter_children_and_pseudos {
-    ($node_expr:expr, $cb:expr) => {{
-        // Load node
-        let node = &mut $node_expr;
+    ($nodes:expr, $node_id:expr, $cb:expr) => {{
+        let node_id = $node_id;
 
         // Copy before, after, and take children
-        let before = node.before();
-        let after = node.after();
-        let children = core::mem::take(&mut node.children);
+        let before = $nodes[node_id].before();
+        let after = $nodes[node_id].after();
+        let children = $nodes.take_composed_children(node_id);
 
         if let Some(before) = before {
             $cb(before)
@@ -23,11 +26,79 @@ macro_rules! iter_children_and_pseudos {
             $cb(after)
         }
 
-        // Reload node and put children back
-        $node_expr.children = children;
+        // Put children back
+        $nodes.restore_composed_children(node_id, children);
     }};
 }
 pub(crate) use iter_children_and_pseudos;
+
+/// A composed child list taken out of the tree, to iterate it while mutating the tree
+/// without allocating. Put it back with [`NodeTree::restore_composed_children`].
+pub(crate) struct TakenChildren {
+    ids: ThinVec<NodeId>,
+    #[cfg(feature = "shadow-dom")]
+    source: ChildSource,
+}
+
+#[cfg(feature = "shadow-dom")]
+enum ChildSource {
+    /// The node's own `children`.
+    Own,
+    /// A host's shadow root's `children`.
+    ShadowRoot(NodeId),
+    /// A slot's assigned nodes.
+    Slot,
+}
+
+impl std::ops::Deref for TakenChildren {
+    type Target = [NodeId];
+    fn deref(&self) -> &[NodeId] {
+        &self.ids
+    }
+}
+
+impl NodeTree {
+    /// Takes the composed children of `id` (see [`Node::composed_children`]) out of the tree.
+    pub(crate) fn take_composed_children(&mut self, id: NodeId) -> TakenChildren {
+        #[cfg(feature = "shadow-dom")]
+        if let Some(shadow) = self[id].shadow.as_mut() {
+            if let Some(root) = shadow.shadow_root {
+                return TakenChildren {
+                    ids: std::mem::take(&mut self[root].children),
+                    source: ChildSource::ShadowRoot(root),
+                };
+            }
+            if !shadow.assigned_nodes.is_empty() {
+                return TakenChildren {
+                    ids: std::mem::take(&mut shadow.assigned_nodes),
+                    source: ChildSource::Slot,
+                };
+            }
+        }
+        TakenChildren {
+            ids: std::mem::take(&mut self[id].children),
+            #[cfg(feature = "shadow-dom")]
+            source: ChildSource::Own,
+        }
+    }
+
+    /// Puts back a list taken by [`Self::take_composed_children`] for the same `id`.
+    pub(crate) fn restore_composed_children(&mut self, id: NodeId, taken: TakenChildren) {
+        #[cfg(feature = "shadow-dom")]
+        match taken.source {
+            ChildSource::Own => {}
+            ChildSource::ShadowRoot(root) => {
+                self[root].children = taken.ids;
+                return;
+            }
+            ChildSource::Slot => {
+                self[id].shadow_mut().assigned_nodes = taken.ids;
+                return;
+            }
+        }
+        self[id].children = taken.ids;
+    }
+}
 
 #[derive(Clone)]
 /// An pre-order tree traverser for a [BaseDocument].
@@ -86,10 +157,23 @@ impl Iterator for AncestorTraverser<'_> {
 }
 
 impl BaseDocument {
-    /// Collect the nodes into a chain by traversing upwards
+    /// Collect the nodes into a chain by traversing upwards: the event path. With shadow
+    /// DOM it follows the composed tree (a slotted node's parent is its slot, a shadow
+    /// root's its host) and keeps shadow roots, which the embedder retargets at.
     pub fn node_chain(&self, node_id: NodeId) -> Vec<NodeId> {
         let mut chain = Vec::with_capacity(16);
         chain.push(node_id);
+        #[cfg(feature = "shadow-dom")]
+        if self.has_shadow_roots() {
+            let mut current = self.composed_parent(node_id);
+            while let Some(id) = current {
+                if self.nodes[id].is_element() {
+                    chain.push(id);
+                }
+                current = self.composed_parent(id);
+            }
+            return chain;
+        }
         chain.extend(
             AncestorTraverser::new(self, node_id).filter(|id| self.nodes[*id].is_element()),
         );
@@ -121,6 +205,19 @@ impl BaseDocument {
 
             node_id = parent_id;
         }
+    }
+
+    /// Calls `cb` with each composed child of `node_id` (see [`Node::composed_children`]).
+    pub fn iter_composed_children_mut(
+        &mut self,
+        node_id: NodeId,
+        mut cb: impl FnMut(NodeId, &mut BaseDocument),
+    ) {
+        let children = self.nodes.take_composed_children(node_id);
+        for child_id in children.iter().copied() {
+            cb(child_id, self);
+        }
+        self.nodes.restore_composed_children(node_id, children);
     }
 
     pub fn iter_children_mut(
@@ -156,6 +253,35 @@ impl BaseDocument {
         }
     }
 
+    /// Like [`Self::iter_subtree_mut`], but also descends into shadow roots (light plus
+    /// shadow tree), for document bookkeeping. `in_shadow` is whether `node_id` is inside a
+    /// shadow tree; the callback gets it for each node.
+    pub(crate) fn iter_subtree_with_shadow_mut(
+        &mut self,
+        node_id: NodeId,
+        in_shadow: bool,
+        mut cb: impl FnMut(NodeId, &mut BaseDocument, bool),
+    ) {
+        inner(self, node_id, in_shadow, &mut cb);
+        fn inner(
+            doc: &mut BaseDocument,
+            node_id: NodeId,
+            in_shadow: bool,
+            cb: &mut impl FnMut(NodeId, &mut BaseDocument, bool),
+        ) {
+            cb(node_id, doc, in_shadow);
+            #[cfg(feature = "shadow-dom")]
+            if let Some(root) = doc.nodes[node_id].shadow_root_id() {
+                inner(doc, root, true, cb);
+            }
+            let children = std::mem::take(&mut doc.nodes[node_id].children);
+            for child_id in children.iter().copied() {
+                inner(doc, child_id, in_shadow, cb);
+            }
+            doc.nodes[node_id].children = children;
+        }
+    }
+
     pub fn iter_children_and_pseudos_mut(
         &mut self,
         node_id: NodeId,
@@ -168,7 +294,8 @@ impl BaseDocument {
         }
         self.nodes[node_id].set_pe_by_index(1, before);
 
-        self.iter_children_mut(node_id, &mut cb);
+        // Box construction walks the composed tree.
+        self.iter_composed_children_mut(node_id, &mut cb);
 
         let after = self.nodes[node_id].after();
         self.nodes[node_id].set_pe_by_index(0, None);
@@ -184,19 +311,22 @@ impl BaseDocument {
         let mut look_in_children = true;
         loop {
             // Next is first child
-            let next = if look_in_children && !node.children.is_empty() {
-                let node_id = node.children[0];
+            // The composed tree: shadow trees in place of their hosts' children.
+            let next = if look_in_children && !node.composed_children().is_empty() {
+                let node_id = node.composed_children()[0];
                 &self.nodes[node_id]
             }
             // Next is next sibling or parent
-            else if let Some(parent) = node.parent_node() {
+            else if let Some(parent) = node.flat_parent_id().map(|id| &self.nodes[id]) {
+                // A node outside the composed tree (slot fallback content while the slot
+                // has assigned nodes) continues after its parent.
                 let self_idx = parent
-                    .children
+                    .composed_children()
                     .iter()
                     .position(|id| *id == node.id)
-                    .unwrap();
+                    .unwrap_or(usize::MAX - 1);
                 // Next is next sibling
-                if let Some(sibling_id) = parent.children.get(self_idx + 1) {
+                if let Some(sibling_id) = parent.composed_children().get(self_idx + 1) {
                     look_in_children = true;
                     &self.nodes[*sibling_id]
                 }
@@ -226,7 +356,7 @@ impl BaseDocument {
     /// The node that comes last within `node`'s subtree in document order,
     /// which is what precedes `node`'s successor in reverse order.
     fn deepest_last_descendant<'a>(&'a self, mut node: &'a Node) -> &'a Node {
-        while let Some(last_child_id) = node.children.last() {
+        while let Some(last_child_id) = node.composed_children().last() {
             node = &self.nodes[*last_child_id];
         }
         node
@@ -238,16 +368,19 @@ impl BaseDocument {
         let start_id = start.id;
         let mut node = start;
         loop {
-            let prev = if let Some(parent) = node.parent_node() {
+            let prev = if let Some(parent) = node.flat_parent_id().map(|id| &self.nodes[id]) {
+                // A node outside the composed tree continues before its parent.
                 let self_idx = parent
-                    .children
+                    .composed_children()
                     .iter()
                     .position(|id| *id == node.id)
-                    .unwrap();
+                    .unwrap_or(0);
                 // Previous is the deepest last descendant of the previous
                 // sibling, or the parent when there is no previous sibling
                 if self_idx > 0 {
-                    self.deepest_last_descendant(&self.nodes[parent.children[self_idx - 1]])
+                    self.deepest_last_descendant(
+                        &self.nodes[parent.composed_children()[self_idx - 1]],
+                    )
                 } else {
                     parent
                 }
@@ -278,7 +411,8 @@ impl BaseDocument {
                 break;
             }
             ancestors.push(id);
-            maybe_id = node.parent;
+            // The flat tree (so `:host(:hover)` and hover on slotted content work).
+            maybe_id = node.flat_parent_id();
         }
         ancestors.reverse();
         ancestors
@@ -333,6 +467,16 @@ impl BaseDocument {
         let divergent_b = chain_b[common_depth];
         let parent_id = chain_a[common_depth - 1];
         let parent = &self.nodes[parent_id];
+
+        // A shadow tree comes before its host's light children.
+        #[cfg(feature = "shadow-dom")]
+        if parent.shadow_root_id() == Some(divergent_a) {
+            return Ordering::Less;
+        }
+        #[cfg(feature = "shadow-dom")]
+        if parent.shadow_root_id() == Some(divergent_b) {
+            return Ordering::Greater;
+        }
 
         // Pseudo-element nodes are not in `parent.children`, so the sibling scan below
         // cannot find them. In box order, ::before comes before all of the children of

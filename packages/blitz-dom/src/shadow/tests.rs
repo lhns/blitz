@@ -1,0 +1,682 @@
+use blitz_traits::node_id::NodeId;
+use blitz_traits::shell::{ColorScheme, Viewport};
+use markup5ever::{LocalName, QualName, ns};
+
+use super::{ShadowError, ShadowRootMode, SheetScope};
+use crate::{Attribute, BaseDocument, DocumentConfig, DocumentMutator};
+
+const RED: &str = "rgb(255, 0, 0)";
+const GREEN: &str = "rgb(0, 128, 0)";
+const BLUE: &str = "rgb(0, 0, 255)";
+const BLACK: &str = "rgb(0, 0, 0)";
+
+fn el(m: &mut DocumentMutator<'_>, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
+    let attrs = attrs
+        .iter()
+        .map(|(name, value)| Attribute {
+            name: QualName::new(None, ns!(), LocalName::from(*name)),
+            value: value.to_string(),
+        })
+        .collect();
+    m.create_element(QualName::new(None, ns!(html), LocalName::from(tag)), attrs)
+}
+
+fn style(m: &mut DocumentMutator<'_>, css: &str) -> NodeId {
+    let style = el(m, "style", &[]);
+    let text = m.create_text_node(css);
+    m.append_children(style, &[text]);
+    style
+}
+
+fn attr(name: &str) -> QualName {
+    QualName::new(None, ns!(), LocalName::from(name))
+}
+
+/// A document `<html><style>{css}</style><body style="margin: 0"></body></html>`.
+fn document(css: &str) -> (BaseDocument, NodeId) {
+    let mut doc = BaseDocument::new(DocumentConfig {
+        viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+        ..Default::default()
+    });
+    let root = doc.root_node().id;
+    let body = {
+        let mut m = doc.mutate();
+        let html = el(&mut m, "html", &[]);
+        let sheet = style(&mut m, css);
+        let body = el(&mut m, "body", &[("style", "margin: 0")]);
+        m.append_children(html, &[sheet, body]);
+        m.append_children(root, &[html]);
+        body
+    };
+    (doc, body)
+}
+
+fn color(doc: &BaseDocument, id: NodeId) -> String {
+    doc.resolved_style_value(id, "color")
+}
+
+#[test]
+fn light_dom_is_untouched_and_slots_compose() {
+    let (mut doc, body) = document("");
+    let (host, a, b, root, slot_default, slot_named, fallback) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let a = el(&mut m, "p", &[]);
+        let b = el(&mut m, "span", &[("slot", "side")]);
+        m.append_children(host, &[a, b]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let slot_default = el(&mut m, "slot", &[]);
+        let fallback = m.create_text_node("fallback");
+        m.append_children(slot_default, &[fallback]);
+        let slot_named = el(&mut m, "slot", &[("name", "side")]);
+        m.append_children(root, &[slot_default, slot_named]);
+        (host, a, b, root, slot_default, slot_named, fallback)
+    };
+    assert_eq!(
+        doc.mutate().attach_shadow(host, ShadowRootMode::Open),
+        Err(ShadowError::AlreadyHasShadowRoot)
+    );
+    // Light tree untouched; the composed tree goes through the shadow root.
+    assert_eq!(doc.nodes[host].children.as_slice(), &[a, b]);
+    assert_eq!(doc.shadow_root_of(host), Some(root));
+    assert_eq!(doc.shadow_host_of(root), Some(host));
+    assert_eq!(doc.shadow_root_mode(root), Some(ShadowRootMode::Open));
+    assert!(doc.is_shadow_root(root));
+    assert_eq!(doc.composed_children(host), &[slot_default, slot_named]);
+    doc.flush_shadow_state();
+    assert_eq!(doc.composed_children(slot_default), &[a]);
+    assert_eq!(doc.composed_children(slot_named), &[b]);
+    assert_eq!(doc.assigned_slot(a), Some(slot_default));
+    assert_eq!(doc.containing_shadow_root(slot_named), Some(root));
+    assert_eq!(doc.containing_shadow_root(a), None);
+    // Slot children (fallback) are still its DOM children.
+    assert_eq!(doc.nodes[slot_default].children.as_slice(), &[fallback]);
+    // Event path: slotted node -> slot -> root -> host.
+    assert_eq!(doc.composed_parent(a), Some(slot_default));
+    assert_eq!(doc.composed_parent(slot_default), Some(root));
+    assert_eq!(doc.composed_parent(root), Some(host));
+    let chain = doc.node_chain(a);
+    assert_eq!(&chain[..4], &[a, slot_default, root, host]);
+    assert!(chain.contains(&body));
+
+    // Removing the named child: its slot falls back to its own children (none here).
+    doc.mutate().remove_node(b);
+    doc.flush_shadow_state();
+    assert!(doc.composed_children(slot_named).is_empty());
+    assert_eq!(doc.nodes[host].children.as_slice(), &[a]);
+    assert_eq!(doc.assigned_slot(b), None);
+}
+
+#[test]
+fn slot_assignment_follows_attributes_and_records_changes() {
+    let (mut doc, body) = document("");
+    let (host, a, b, text, first, second, named) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let a = el(&mut m, "p", &[("slot", "x")]);
+        let b = el(&mut m, "p", &[]);
+        let text = m.create_text_node("t");
+        m.append_children(host, &[a, b, text]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Closed).unwrap();
+        let first = el(&mut m, "slot", &[]);
+        let second = el(&mut m, "slot", &[]);
+        let named = el(&mut m, "slot", &[("name", "x")]);
+        m.append_children(root, &[first, second, named]);
+        (host, a, b, text, first, second, named)
+    };
+    doc.flush_shadow_state();
+    // The first default slot in tree order takes the text and the unnamed element.
+    assert_eq!(doc.assigned_nodes(first, false), vec![b, text]);
+    assert!(doc.assigned_nodes(second, false).is_empty());
+    assert_eq!(doc.assigned_nodes(named, false), vec![a]);
+    let mut changes = doc.take_slot_changes();
+    changes.sort();
+    let mut expected = vec![first, named];
+    expected.sort();
+    assert_eq!(changes, expected);
+
+    // `slot` attribute change on a host child.
+    doc.mutate().set_attribute(b, attr("slot"), "x");
+    doc.flush_shadow_state();
+    assert_eq!(doc.assigned_nodes(named, false), vec![a, b]);
+    assert_eq!(doc.assigned_nodes(first, false), vec![text]);
+    assert_eq!(doc.take_slot_changes().len(), 2);
+
+    // `name` change of a slot.
+    doc.mutate().set_attribute(named, attr("name"), "y");
+    doc.flush_shadow_state();
+    assert!(doc.assigned_nodes(named, false).is_empty());
+    assert_eq!(doc.assigned_slot(a), None);
+
+    // Removing the default slot moves its nodes to the next one.
+    doc.mutate().remove_node(first);
+    doc.flush_shadow_state();
+    assert_eq!(doc.assigned_nodes(second, false), vec![text]);
+    assert!(doc.take_slot_changes().contains(&first));
+    assert_eq!(
+        doc.shadow_root_mode(doc.shadow_root_of(host).unwrap()),
+        Some(ShadowRootMode::Closed)
+    );
+}
+
+#[test]
+fn nested_hosts_flatten_slots() {
+    let (mut doc, body) = document("");
+    let (outer_slot, inner_slot, item) = {
+        let mut m = doc.mutate();
+        let outer = el(&mut m, "div", &[]);
+        let item = el(&mut m, "span", &[]);
+        m.append_children(outer, &[item]);
+        m.append_children(body, &[outer]);
+        let outer_root = m.attach_shadow(outer, ShadowRootMode::Open).unwrap();
+        // The outer tree has an inner host whose light child is the outer slot.
+        let inner = el(&mut m, "div", &[]);
+        let outer_slot = el(&mut m, "slot", &[]);
+        m.append_children(inner, &[outer_slot]);
+        m.append_children(outer_root, &[inner]);
+        let inner_root = m.attach_shadow(inner, ShadowRootMode::Open).unwrap();
+        let inner_slot = el(&mut m, "slot", &[]);
+        m.append_children(inner_root, &[inner_slot]);
+        (outer_slot, inner_slot, item)
+    };
+    doc.resolve(0.0);
+    assert_eq!(doc.assigned_nodes(outer_slot, false), vec![item]);
+    assert_eq!(doc.assigned_nodes(inner_slot, false), vec![outer_slot]);
+    assert_eq!(doc.assigned_nodes(inner_slot, true), vec![item]);
+    assert_eq!(doc.node_chain(item)[..3], [item, outer_slot, inner_slot]);
+}
+
+#[test]
+fn slotted_content_is_laid_out_inside_the_shadow_wrapper() {
+    let (mut doc, body) = document("");
+    let (wrapper, p, unassigned, fallback_text_parent) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let p = el(&mut m, "p", &[("style", "height: 20px; margin: 0")]);
+        let unassigned = el(
+            &mut m,
+            "p",
+            &[("slot", "nowhere"), ("style", "height: 50px")],
+        );
+        m.append_children(host, &[p, unassigned]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let top = el(&mut m, "div", &[("style", "height: 7px")]);
+        let wrapper = el(
+            &mut m,
+            "div",
+            &[("style", "padding-left: 10px; width: 100px; height: 30px")],
+        );
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(wrapper, &[slot]);
+        let other = el(&mut m, "slot", &[("name", "other")]);
+        let fallback = el(&mut m, "div", &[("style", "height: 11px")]);
+        m.append_children(other, &[fallback]);
+        m.append_children(root, &[top, wrapper, other]);
+        (wrapper, p, unassigned, fallback)
+    };
+    doc.resolve(0.0);
+    let rect = doc.get_client_bounding_rect(p).unwrap();
+    assert_eq!(
+        (rect.x, rect.y, rect.width, rect.height),
+        (10.0, 7.0, 100.0, 20.0)
+    );
+    let wrapper_rect = doc.get_client_bounding_rect(wrapper).unwrap();
+    assert_eq!(wrapper_rect.y, 7.0);
+    // Fallback content of a slot with nothing assigned renders.
+    let fallback = doc.get_client_bounding_rect(fallback_text_parent).unwrap();
+    assert_eq!((fallback.y, fallback.height), (37.0, 11.0));
+    // The host's own height comes from its shadow tree, not the unassigned light child.
+    let body_rect = doc.get_client_bounding_rect(body).unwrap();
+    assert_eq!(body_rect.height, 48.0);
+    assert!(
+        doc.get_client_bounding_rect(unassigned)
+            .is_none_or(|r| r.height == 0.0 || r.width == 0.0)
+            || doc.nodes[unassigned].layout_parent.get().is_none()
+    );
+
+    // Hit testing reaches into the shadow tree.
+    let hit = doc.hit(15.0, 10.0).unwrap();
+    assert_eq!(hit.node_id, p);
+    let hit = doc.hit(5.0, 3.0).unwrap();
+    assert_ne!(hit.node_id, body);
+
+    // A second mutation after the first resolve: the dirty bits reach slotted content.
+    doc.mutate().set_style_property(p, "height", "40px");
+    doc.resolve(0.0);
+    assert_eq!(doc.get_client_bounding_rect(p).unwrap().height, 40.0);
+    doc.mutate()
+        .set_style_property(wrapper, "padding-left", "20px");
+    doc.resolve(0.0);
+    assert_eq!(doc.get_client_bounding_rect(p).unwrap().x, 20.0);
+}
+
+#[test]
+fn styles_are_scoped_to_their_tree() {
+    let (mut doc, body) = document(
+        "p { color: rgb(255, 0, 0) } .host > p { color: rgb(0, 0, 255) } span { color: rgb(0, 128, 0) }",
+    );
+    let (host, light_p, shadow_p, shadow_span, slotted_span) = {
+        let mut m = doc.mutate();
+        let host = el(
+            &mut m,
+            "div",
+            &[("class", "host"), ("style", "color: rgb(1, 2, 3)")],
+        );
+        let light_p = el(&mut m, "p", &[]);
+        let slotted_span = el(&mut m, "span", &[]);
+        m.append_children(host, &[light_p, slotted_span]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let sheet = style(
+            &mut m,
+            "span { color: rgb(0, 0, 255) } slot { color: rgb(9, 9, 9) }",
+        );
+        let shadow_p = el(&mut m, "p", &[]);
+        let shadow_span = el(&mut m, "span", &[]);
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(root, &[sheet, shadow_p, shadow_span, slot]);
+        (host, light_p, shadow_p, shadow_span, slotted_span)
+    };
+    doc.resolve(0.0);
+    // Document rules match light content (also when slotted), not shadow content.
+    assert_eq!(color(&doc, light_p), BLUE);
+    assert_eq!(color(&doc, slotted_span), GREEN);
+    // A shadow child inherits from the host; `.host > p` does not reach into the tree.
+    assert_eq!(color(&doc, shadow_p), "rgb(1, 2, 3)");
+    // Shadow rules match shadow content only.
+    assert_eq!(color(&doc, shadow_span), BLUE);
+    assert_eq!(color(&doc, host), "rgb(1, 2, 3)");
+    let _ = RED;
+    // Without a rule, slotted content inherits from its slot.
+    doc.mutate().set_attribute(slotted_span, attr("class"), "x");
+    let (mut doc2, body2) = document("");
+    let text_holder = {
+        let mut m = doc2.mutate();
+        let host = el(&mut m, "div", &[]);
+        let holder = el(&mut m, "b", &[]);
+        m.append_children(host, &[holder]);
+        m.append_children(body2, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let slot = el(&mut m, "slot", &[("style", "color: rgb(0, 128, 0)")]);
+        m.append_children(root, &[slot]);
+        holder
+    };
+    doc2.resolve(0.0);
+    assert_eq!(color(&doc2, text_holder), GREEN);
+}
+
+#[test]
+fn host_slotted_part_and_host_context_rules() {
+    let (mut doc, body) = document(
+        "x-a::part(label) { color: rgb(0, 0, 255) } x-b::part(inner) { color: rgb(0, 128, 0) }",
+    );
+    let (dark, host, label, slotted, plain_host, outer_b, inner_label) = {
+        let mut m = doc.mutate();
+        let dark = el(&mut m, "section", &[("class", "dark")]);
+        let host = el(&mut m, "x-a", &[]);
+        let slotted = el(&mut m, "p", &[]);
+        m.append_children(host, &[slotted]);
+        let plain_host = el(&mut m, "x-a", &[("class", "x")]);
+        m.append_children(dark, &[host]);
+        m.append_children(body, &[dark, plain_host]);
+        let css = ":host { color: rgb(255, 0, 0) } :host(.x) { color: rgb(0, 128, 0) } \
+                   :host-context(.dark) div { color: rgb(0, 0, 255) } \
+                   ::slotted(p) { color: rgb(0, 128, 0) } div { color: rgb(5, 5, 5) }";
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let sheet = style(&mut m, css);
+        let label = el(&mut m, "div", &[("part", "label")]);
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(root, &[sheet, label, slot]);
+        let root2 = m.attach_shadow(plain_host, ShadowRootMode::Open).unwrap();
+        let sheet2 = style(&mut m, css);
+        let div2 = el(&mut m, "div", &[]);
+        m.append_children(root2, &[sheet2, div2]);
+
+        // x-b exports the `label` part of its inner x-c as `inner`.
+        let outer_b = el(&mut m, "x-b", &[]);
+        m.append_children(body, &[outer_b]);
+        let b_root = m.attach_shadow(outer_b, ShadowRootMode::Open).unwrap();
+        let inner_c = el(&mut m, "x-c", &[("exportparts", "label: inner")]);
+        m.append_children(b_root, &[inner_c]);
+        let c_root = m.attach_shadow(inner_c, ShadowRootMode::Open).unwrap();
+        let inner_label = el(&mut m, "span", &[("part", "label")]);
+        m.append_children(c_root, &[inner_label]);
+        (dark, host, label, slotted, plain_host, outer_b, inner_label)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, host), RED);
+    assert_eq!(color(&doc, plain_host), GREEN);
+    assert_eq!(color(&doc, slotted), GREEN);
+    // `::part(label)` from the document beats the shadow tree's `div` rule.
+    assert_eq!(color(&doc, label), BLUE);
+    assert_eq!(color(&doc, inner_label), GREEN);
+    let _ = outer_b;
+
+    // `:host-context(.dark)` (rewritten to `:host(.dark)`) matches on the host itself ...
+    let plain_root = doc.shadow_root_of(plain_host).unwrap();
+    let plain_div = doc.nodes[plain_root].children[1];
+    assert_eq!(color(&doc, plain_div), "rgb(5, 5, 5)");
+    doc.mutate()
+        .set_attribute(plain_host, attr("class"), "x dark");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, plain_div), BLUE);
+    doc.mutate().set_attribute(plain_host, attr("class"), "x");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, plain_div), "rgb(5, 5, 5)");
+    // ... but not through a `.dark` ancestor (the documented limitation of the rewrite).
+    let host_root = doc.shadow_root_of(host).unwrap();
+    let extra = {
+        let mut m = doc.mutate();
+        let extra = el(&mut m, "div", &[]);
+        m.append_children(host_root, &[extra]);
+        extra
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, extra), "rgb(5, 5, 5)");
+    let _ = dark;
+
+    // Removing `exportparts` stops the outer rule.
+    let inner_c = doc.nodes[doc.shadow_root_of(outer_b).unwrap()].children[0];
+    doc.mutate().clear_attribute(inner_c, attr("exportparts"));
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, inner_label), BLACK);
+}
+
+#[test]
+fn defined_and_custom_states() {
+    let (mut doc, body) = document(
+        "x-a:not(:defined) { color: rgb(255, 0, 0) } x-a:defined { color: rgb(0, 128, 0) } \
+         x-a:state(on) span { color: rgb(0, 0, 255) } p:defined { color: rgb(0, 128, 0) }",
+    );
+    let (a, sibling, span, p, host) = {
+        let mut m = doc.mutate();
+        let a = el(&mut m, "x-a", &[]);
+        let sibling = el(&mut m, "x-a", &[]);
+        let span = el(&mut m, "span", &[]);
+        m.append_children(a, &[span]);
+        let p = el(&mut m, "p", &[]);
+        let host = el(&mut m, "x-h", &[]);
+        m.append_children(body, &[a, sibling, p, host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let sheet = style(&mut m, ":host(:state(big)) { color: rgb(0, 0, 255) }");
+        m.append_children(root, &[sheet]);
+        (a, sibling, span, p, host)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, a), RED);
+    assert_eq!(color(&doc, p), GREEN);
+    assert!(!doc.is_defined(a) && doc.is_defined(p));
+
+    // Same-named siblings that differ must not share styles.
+    doc.mutate().set_defined(a, true);
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, a), GREEN);
+    assert_eq!(color(&doc, sibling), RED);
+
+    doc.mutate().set_custom_state(a, "on", true);
+    doc.resolve(0.0);
+    assert!(doc.has_custom_state(a, "on"));
+    assert_eq!(color(&doc, span), BLUE);
+    doc.mutate().set_custom_state(a, "on", false);
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, span), GREEN);
+
+    assert_eq!(color(&doc, host), BLACK);
+    doc.mutate().set_custom_state(host, "big", true);
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, host), BLUE);
+    doc.mutate().clear_custom_states(host);
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, host), BLACK);
+}
+
+#[test]
+fn constructed_sheets_share_cascade_data() {
+    let (mut doc, body) = document("");
+    let (r1, r2, d1, d2, sheet) = {
+        let mut m = doc.mutate();
+        let h1 = el(&mut m, "x-a", &[]);
+        let h2 = el(&mut m, "x-a", &[]);
+        m.append_children(body, &[h1, h2]);
+        let r1 = m.attach_shadow(h1, ShadowRootMode::Open).unwrap();
+        let r2 = m.attach_shadow(h2, ShadowRootMode::Open).unwrap();
+        let d1 = el(&mut m, "div", &[]);
+        let d2 = el(&mut m, "div", &[]);
+        m.append_children(r1, &[d1]);
+        m.append_children(r2, &[d2]);
+        let sheet = m.create_sheet().unwrap();
+        m.replace_sheet(sheet, "div { color: rgb(0, 0, 255) }")
+            .unwrap();
+        m.set_adopted_sheets(SheetScope::ShadowRoot(r1), &[sheet])
+            .unwrap();
+        m.set_adopted_sheets(SheetScope::ShadowRoot(r2), &[sheet])
+            .unwrap();
+        (r1, r2, d1, d2, sheet)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, d1), BLUE);
+    assert_eq!(color(&doc, d2), BLUE);
+    let data1 = doc.shadow_root_cascade_data(r1).unwrap();
+    assert_eq!(data1, doc.shadow_root_cascade_data(r2).unwrap());
+
+    // Replacing updates every adopter, which still share.
+    doc.mutate()
+        .replace_sheet(sheet, "div { color: rgb(0, 128, 0) }")
+        .unwrap();
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, d1), GREEN);
+    assert_eq!(color(&doc, d2), GREEN);
+    assert_eq!(
+        doc.shadow_root_cascade_data(r1),
+        doc.shadow_root_cascade_data(r2)
+    );
+
+    // The document adopts too, after its own sheets.
+    doc.mutate()
+        .set_adopted_sheets(SheetScope::Document, &[sheet])
+        .unwrap();
+    let light = {
+        let mut m = doc.mutate();
+        let light = el(&mut m, "div", &[]);
+        m.append_children(body, &[light]);
+        light
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, light), GREEN);
+
+    // Release: freed only once nothing adopts it.
+    doc.mutate().release_sheet(sheet);
+    assert_eq!(doc.constructed_sheet_count(), 1);
+    assert_eq!(
+        doc.mutate()
+            .set_adopted_sheets(SheetScope::ShadowRoot(r1), &[sheet]),
+        Err(ShadowError::UnknownSheet)
+    );
+    {
+        let mut m = doc.mutate();
+        m.set_adopted_sheets(SheetScope::ShadowRoot(r1), &[])
+            .unwrap();
+        m.set_adopted_sheets(SheetScope::ShadowRoot(r2), &[])
+            .unwrap();
+        m.set_adopted_sheets(SheetScope::Document, &[]).unwrap();
+    }
+    assert_eq!(doc.constructed_sheet_count(), 0);
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, d1), BLACK);
+    assert_eq!(color(&doc, light), BLACK);
+    assert_eq!(
+        doc.mutate().replace_sheet(sheet, ""),
+        Err(ShadowError::UnknownSheet)
+    );
+}
+
+#[test]
+fn constructed_sheets_are_bounded() {
+    let (mut doc, _) = document("");
+    let mut m = doc.mutate();
+    for _ in 0..super::styles::MAX_CONSTRUCTED_SHEETS {
+        m.create_sheet().unwrap();
+    }
+    assert_eq!(m.create_sheet(), Err(ShadowError::TooManySheets));
+}
+
+#[test]
+fn identical_style_elements_share_one_sheet() {
+    let (mut doc, body) = document("");
+    let css = "div { color: rgb(0, 0, 255) }";
+    let (r1, r2, r3, s1, s2) = {
+        let mut m = doc.mutate();
+        let hosts: Vec<NodeId> = (0..3).map(|_| el(&mut m, "x-a", &[])).collect();
+        m.append_children(body, &hosts);
+        let roots: Vec<NodeId> = hosts
+            .iter()
+            .map(|h| m.attach_shadow(*h, ShadowRootMode::Open).unwrap())
+            .collect();
+        // One `<style>` gets its text before it is inserted, as Lit does.
+        let s1 = style(&mut m, css);
+        let s2 = style(&mut m, css);
+        let s3 = style(&mut m, "div { color: rgb(0, 128, 0) }");
+        m.append_children(roots[0], &[s1]);
+        m.append_children(roots[1], &[s2]);
+        m.append_children(roots[2], &[s3]);
+        (roots[0], roots[1], roots[2], s1, s2)
+    };
+    doc.resolve(0.0);
+    let sheet_of = |doc: &BaseDocument, id: NodeId| match &doc.nodes[id]
+        .element_data()
+        .unwrap()
+        .special_data
+    {
+        crate::node::SpecialElementData::Stylesheet(sheet) => sheet.clone(),
+        _ => panic!("no sheet"),
+    };
+    assert!(sheet_of(&doc, s1) == sheet_of(&doc, s2));
+    assert_eq!(
+        doc.shadow_root_cascade_data(r1),
+        doc.shadow_root_cascade_data(r2)
+    );
+    assert_ne!(
+        doc.shadow_root_cascade_data(r1),
+        doc.shadow_root_cascade_data(r3)
+    );
+    // Shadow sheets never reach the document's author sheets.
+    assert_eq!(doc.author_stylesheets().count(), 1);
+
+    // A `<style>` moved from the document into a shadow tree is rescoped.
+    let (moved, div) = {
+        let mut m = doc.mutate();
+        let moved = style(&mut m, "b { color: rgb(0, 128, 0) }");
+        m.append_children(body, &[moved]);
+        let div = el(&mut m, "b", &[]);
+        m.append_children(r1, &[div]);
+        (moved, div)
+    };
+    doc.resolve(0.0);
+    assert_eq!(doc.author_stylesheets().count(), 2);
+    assert_eq!(color(&doc, div), BLACK);
+    doc.mutate().append_children(r1, &[moved]);
+    doc.resolve(0.0);
+    assert_eq!(doc.author_stylesheets().count(), 1);
+    assert_eq!(color(&doc, div), GREEN);
+}
+
+#[test]
+fn ids_in_shadow_trees_stay_out_of_the_document_map() {
+    let (mut doc, body) = document("");
+    let (root, inner) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let inner = el(&mut m, "div", &[("id", "inner")]);
+        m.append_children(root, &[inner]);
+        (root, inner)
+    };
+    assert_eq!(doc.get_element_by_id("inner"), None);
+    assert_eq!(doc.get_element_by_id_in(root, "inner"), Some(inner));
+    doc.mutate().set_attribute(inner, attr("id"), "renamed");
+    assert_eq!(doc.get_element_by_id("renamed"), None);
+    assert_eq!(doc.get_element_by_id_in(root, "renamed"), Some(inner));
+}
+
+#[test]
+fn dropping_a_host_frees_its_shadow_tree() {
+    let (mut doc, body) = document("");
+    let (host, root, inner, inner_text, sheet) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let sheet_style = style(&mut m, "div { color: red }");
+        let inner = el(&mut m, "div", &[]);
+        let inner_text = m.create_text_node("x");
+        m.append_children(inner, &[inner_text]);
+        m.append_children(root, &[sheet_style, inner]);
+        let sheet = m.create_sheet().unwrap();
+        m.set_adopted_sheets(SheetScope::ShadowRoot(root), &[sheet])
+            .unwrap();
+        m.release_sheet(sheet);
+        (host, root, inner, inner_text, sheet)
+    };
+    doc.resolve(0.0);
+    let before = doc.nodes.len();
+    doc.mutate().remove_and_drop_node(host);
+    for id in [host, root, inner, inner_text] {
+        assert!(doc.get_node(id).is_none());
+    }
+    assert_eq!(doc.nodes.len(), before - 6);
+    assert_eq!(doc.nodes.shadow_root_count(), 0);
+    assert_eq!(doc.constructed_sheet_count(), 0);
+    let _ = sheet;
+    doc.resolve(0.0);
+}
+
+#[test]
+fn removing_and_reinserting_a_host_keeps_its_shadow_styles() {
+    let (mut doc, body) = document("");
+    let (host, inner) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let sheet = style(&mut m, "span { color: rgb(0, 0, 255) }");
+        let inner = el(&mut m, "span", &[]);
+        m.append_children(root, &[sheet, inner]);
+        (host, inner)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, inner), BLUE);
+    doc.mutate().remove_node(host);
+    assert!(!doc.nodes[inner].flags.is_in_document());
+    doc.mutate().append_children(body, &[host]);
+    assert!(doc.nodes[inner].flags.is_in_document());
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, inner), BLUE);
+}
+
+#[test]
+fn hovering_shadow_content_hovers_the_host() {
+    let (mut doc, body) = document("");
+    let (host, inner) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let sheet = style(
+            &mut m,
+            ":host(:hover) { color: rgb(0, 0, 255) } div { height: 10px }",
+        );
+        let inner = el(&mut m, "div", &[]);
+        m.append_children(root, &[sheet, inner]);
+        (host, inner)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, host), BLACK);
+    doc.set_hover_to(5.0, 5.0);
+    assert_eq!(doc.get_hover_node_id(), Some(inner));
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, host), BLUE);
+}

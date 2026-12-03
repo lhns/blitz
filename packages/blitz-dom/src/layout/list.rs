@@ -44,7 +44,7 @@ fn collect_list_item_children_cached(
     node_id: NodeId,
     cache: &mut MarkerCache,
 ) {
-    let mut children = doc.nodes[node_id].children.clone();
+    let mut children = doc.nodes[node_id].composed_children().to_vec();
     if reversed {
         children.reverse();
     }

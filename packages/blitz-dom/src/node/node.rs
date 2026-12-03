@@ -62,6 +62,10 @@ bitflags! {
         const IS_IN_DOCUMENT = 0b00000100;
         /// Whether the node is an inline box whose in-flow content is block-level only
         const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00001000;
+        /// The node is a shadow root: an element-kind node whose `parent` is its host but
+        /// which is not among the host's `children`, and which Stylo never sees as an element.
+        #[cfg(feature = "shadow-dom")]
+        const IS_SHADOW_ROOT = 0b00010000;
     }
 }
 
@@ -82,6 +86,14 @@ impl NodeFlags {
     }
 
     #[inline(always)]
+    pub fn is_shadow_root(&self) -> bool {
+        #[cfg(feature = "shadow-dom")]
+        return self.contains(Self::IS_SHADOW_ROOT);
+        #[cfg(not(feature = "shadow-dom"))]
+        false
+    }
+
+    #[inline(always)]
     pub fn reset_construction_flags(&mut self) {
         self.remove(Self::IS_INLINE_ROOT);
         self.remove(Self::IS_TABLE_ROOT);
@@ -99,6 +111,10 @@ pub struct Node {
     pub parent: Option<NodeId>,
     // What are our children?
     pub children: ThinVec<NodeId>,
+    /// Shadow DOM state held out of line (shadow root of a host, slot assignment,
+    /// custom states, a root's scoped styles), so a node grows by one pointer.
+    #[cfg(feature = "shadow-dom")]
+    pub shadow: Option<Box<crate::shadow::ShadowData>>,
     /// Our parent in the layout hierachy: a separate list that includes anonymous collections of inline elements
     pub layout_parent: Cell<Option<NodeId>>,
     /// A separate child list that includes anonymous collections of inline elements
@@ -343,6 +359,11 @@ impl Node {
     /// document nodes). Returns `None` for text/comment nodes.
     #[inline]
     fn dirty_descendants_flag(&self) -> Option<&AtomicBool> {
+        // A shadow root is never visited by the style traversal, which would leave a set
+        // bit on it forever and break the early-out of `mark_ancestors_dirty`.
+        if self.flags.is_shadow_root() {
+            return None;
+        }
         match &self.data {
             NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
                 Some(&data.dirty_descendants)
@@ -356,6 +377,9 @@ impl Node {
     /// document nodes). Returns `None` for text/comment nodes.
     #[inline]
     fn damaged_descendants_flag(&self) -> Option<&AtomicBool> {
+        if self.flags.is_shadow_root() {
+            return None;
+        }
         match &self.data {
             NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
                 Some(&data.damaged_descendants)
@@ -429,6 +453,8 @@ impl Node {
             id,
             parent: None,
             children: ThinVec::new(),
+            #[cfg(feature = "shadow-dom")]
+            shadow: None,
             layout_parent: Cell::new(None),
             oof_containing_block: Cell::new(None),
             layout_children: RefCell::new(None),
@@ -492,6 +518,10 @@ impl Node {
     }
 
     pub(crate) fn display_style(&self) -> Option<StyloDisplay> {
+        // A shadow root is never styled and generates no box.
+        if self.flags.is_shadow_root() {
+            return Some(StyloDisplay::Contents);
+        }
         let display = self.primary_styles().as_ref()?.clone_display();
         Some(
             if self.element_data().is_some_and(|el| el.is_button_input()) {
@@ -541,7 +571,7 @@ impl Node {
     }
 
     fn any_child_is_or_contains_block(&self) -> bool {
-        self.children
+        self.composed_children()
             .iter()
             .any(|&child_id| self.tree()[child_id].is_or_contains_block())
     }
@@ -630,7 +660,7 @@ impl Node {
     /// This propagates the dirty flag up the tree so that the style traversal
     /// knows to visit the subtree containing this node.
     pub fn mark_ancestors_dirty(&self) {
-        let mut current_id = self.parent;
+        let mut current_id = self.flat_parent_id();
         while let Some(parent_id) = current_id {
             let parent = &self.tree()[parent_id];
             // If this ancestor already has dirty_descendants set, we can stop
@@ -640,7 +670,7 @@ impl Node {
                     break;
                 }
             }
-            current_id = parent.parent;
+            current_id = parent.flat_parent_id();
         }
     }
 
@@ -669,7 +699,7 @@ impl Node {
                 return;
             }
         }
-        let mut current_id = self.parent;
+        let mut current_id = self.flat_parent_id();
         while let Some(parent_id) = current_id {
             let parent = &self.tree()[parent_id];
             // If this ancestor already has damaged_descendants set, we can stop
@@ -679,7 +709,7 @@ impl Node {
                     break;
                 }
             }
-            current_id = parent.parent;
+            current_id = parent.flat_parent_id();
         }
     }
 
@@ -1029,6 +1059,47 @@ impl Node {
         self.parent.map(|id| self.with(id))
     }
 
+    /// Children in the composed (flat) tree, which style, box construction, layout,
+    /// paint and hit testing walk: a shadow host yields its shadow root's children, a
+    /// `<slot>` with assigned nodes those nodes, any other node its `children`.
+    /// Light-tree walks (DOM APIs, serialization, text content) keep `children`.
+    #[inline]
+    pub fn composed_children(&self) -> &[NodeId] {
+        #[cfg(feature = "shadow-dom")]
+        if let Some(shadow) = &self.shadow {
+            if let Some(root) = shadow.shadow_root {
+                return &self.with(root).children;
+            }
+            if !shadow.assigned_nodes.is_empty() {
+                return &shadow.assigned_nodes;
+            }
+        }
+        &self.children
+    }
+
+    /// The parent in the flat tree, skipping shadow roots (which the style traversal
+    /// never visits): a shadow root's child goes to the host, a slotted light child to
+    /// its slot, an unassigned light child of a host to nothing. This is the chain the
+    /// dirty and damage bits follow.
+    #[inline]
+    pub(crate) fn flat_parent_id(&self) -> Option<NodeId> {
+        #[cfg(feature = "shadow-dom")]
+        if self.tree().shadow_root_count() > 0 && !self.flags.is_shadow_root() {
+            let parent = self.with(self.parent?);
+            if parent.flags.is_shadow_root() {
+                return parent.parent;
+            }
+            if parent
+                .shadow
+                .as_ref()
+                .is_some_and(|s| s.shadow_root.is_some())
+            {
+                return self.shadow.as_ref().and_then(|s| s.assigned_slot);
+            }
+        }
+        self.parent
+    }
+
     /// The node's first DOM child that is an element.
     pub fn first_element_child(&self) -> Option<&Node> {
         self.children
@@ -1104,6 +1175,12 @@ impl Node {
 
     pub fn is_element(&self) -> bool {
         matches!(self.data, NodeData::Element { .. })
+    }
+
+    /// Whether this node is a shadow root (always false without the `shadow-dom` feature).
+    #[inline]
+    pub fn is_shadow_root(&self) -> bool {
+        self.flags.is_shadow_root()
     }
 
     pub fn is_anonymous(&self) -> bool {

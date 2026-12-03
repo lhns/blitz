@@ -175,7 +175,7 @@ impl BaseDocument {
         // Anonymous blocks borrow their children from the DOM tree.
         if !node.is_anonymous() {
             for child in node
-                .children
+                .composed_children()
                 .iter()
                 .copied()
                 .chain(node.before())
