@@ -661,8 +661,8 @@ impl Node {
     /// knows to visit the subtree containing this node.
     pub fn mark_ancestors_dirty(&self) {
         let mut current_id = self.flat_parent_id();
-        while let Some(parent_id) = current_id {
-            let parent = &self.tree()[parent_id];
+        // An ancestor may already be gone while a subtree is dropped (root first).
+        while let Some(parent) = current_id.and_then(|id| self.tree().get(id)) {
             // If this ancestor already has dirty_descendants set, we can stop
             // because all further ancestors must also have it set
             if let Some(flag) = parent.dirty_descendants_flag() {
@@ -700,8 +700,8 @@ impl Node {
             }
         }
         let mut current_id = self.flat_parent_id();
-        while let Some(parent_id) = current_id {
-            let parent = &self.tree()[parent_id];
+        // An ancestor may already be gone while a subtree is dropped (root first).
+        while let Some(parent) = current_id.and_then(|id| self.tree().get(id)) {
             // If this ancestor already has damaged_descendants set, we can stop
             // because all further ancestors must also have it set
             if let Some(flag) = parent.damaged_descendants_flag() {
@@ -1085,7 +1085,8 @@ impl Node {
     pub(crate) fn flat_parent_id(&self) -> Option<NodeId> {
         #[cfg(feature = "shadow-dom")]
         if self.tree().shadow_root_count() > 0 && !self.flags.is_shadow_root() {
-            let parent = self.with(self.parent?);
+            // `None` while a subtree is dropped and the parent is already gone.
+            let parent = self.tree().get(self.parent?)?;
             if parent.flags.is_shadow_root() {
                 return parent.parent;
             }

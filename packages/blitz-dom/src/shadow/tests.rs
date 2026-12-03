@@ -1074,3 +1074,26 @@ fn adopting_no_sheets_restyles_shared_roots() {
     doc.resolve(0.0);
     assert_eq!(color(&doc, d2), BLACK);
 }
+
+#[test]
+fn dropping_a_host_with_slotted_children() {
+    let (mut doc, body) = document("");
+    let (host, slot) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let light = el(&mut m, "p", &[]);
+        m.append_children(host, &[light]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let wrap = el(&mut m, "div", &[]);
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(wrap, &[slot]);
+        m.append_children(root, &[wrap]);
+        (host, slot)
+    };
+    doc.resolve(0.0);
+    // The light child leaves its slot while the slot's host is already gone.
+    doc.mutate().remove_and_drop_node(host);
+    assert!(doc.get_node(slot).is_none());
+    doc.resolve(0.0);
+}
