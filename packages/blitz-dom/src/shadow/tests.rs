@@ -805,3 +805,81 @@ fn document_adopted_sheets_cascade_after_its_own_sheets() {
     doc.resolve(0.0);
     assert_eq!(color(&doc, div), GREEN);
 }
+
+#[test]
+fn slotted_rules_follow_changes_left_of_slotted() {
+    let (mut doc, body) = document("");
+    let (host, wrap, p) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "x-a", &[]);
+        let p = el(&mut m, "p", &[]);
+        m.append_children(host, &[p]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let sheet = style(
+            &mut m,
+            ":host(.x) ::slotted(p) { color: rgb(0, 0, 255) } \
+             .wrap.on ::slotted(p) { color: rgb(0, 128, 0) }",
+        );
+        let wrap = el(&mut m, "div", &[("class", "wrap")]);
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(wrap, &[slot]);
+        m.append_children(root, &[sheet, wrap]);
+        (host, wrap, p)
+    };
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, p), BLACK);
+    doc.mutate().set_attribute(host, attr("class"), "x");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, p), BLUE);
+    doc.mutate().set_attribute(wrap, attr("class"), "wrap on");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, p), GREEN);
+    doc.mutate().set_attribute(wrap, attr("class"), "wrap");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, p), BLUE);
+    doc.mutate().set_attribute(host, attr("class"), "");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, p), BLACK);
+}
+
+#[test]
+fn dropping_slots_or_slotted_nodes_leaves_no_freed_ids() {
+    let (mut doc, body) = document("");
+    let (host, root, a, b) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let a = el(&mut m, "button", &[]);
+        let b = el(&mut m, "button", &[]);
+        m.append_children(host, &[a, b]);
+        m.append_children(body, &[host]);
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(root, &[slot]);
+        (host, root, a, b)
+    };
+    doc.resolve(0.0);
+    // Drop the slot (as `innerHTML` on the root does), then touch the formerly
+    // slotted node before any resolve.
+    doc.mutate().remove_and_drop_all_children(root);
+    assert_eq!(doc.assigned_slot(a), None);
+    doc.mutate().set_attribute(a, attr("class"), "y");
+    assert_eq!(doc.node_chain(a), vec![a]);
+    doc.resolve(0.0);
+
+    // A dropped slotted node leaves its slot's list at once.
+    let slot = {
+        let mut m = doc.mutate();
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(root, &[slot]);
+        slot
+    };
+    doc.resolve(0.0);
+    assert_eq!(doc.assigned_nodes(slot, false), vec![a, b]);
+    doc.mutate().remove_and_drop_node(a);
+    assert_eq!(doc.assigned_nodes(slot, false), vec![b]);
+    doc.set_focus_to(b);
+    doc.focus_next_node();
+    doc.resolve(0.0);
+    let _ = host;
+}

@@ -528,6 +528,15 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     #[cfg(feature = "shadow-dom")]
+    fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
+        // Only filled during the style traversal (see `ShadowData::slotted_cache`).
+        match &self.0.shadow {
+            Some(shadow) => &shadow.slotted_cache,
+            None => &[],
+        }
+    }
+
+    #[cfg(feature = "shadow-dom")]
     fn inheritance_parent(&self) -> Option<Self> {
         // Inherit along the flat tree, while selectors see the light tree.
         TElement::traversal_parent(self)

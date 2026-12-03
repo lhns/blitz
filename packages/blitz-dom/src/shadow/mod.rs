@@ -89,6 +89,10 @@ pub struct ShadowData {
     pub(crate) custom_states: ThinVec<Atom>,
     /// On a shadow root: its mode and scoped styles.
     pub(crate) root: Option<Box<ShadowRootData>>,
+    /// On a slot with assigned nodes, during a style pass: those nodes for Stylo's
+    /// `slotted_nodes` (which hands out references). Built right before the style
+    /// traversal, which inserts no nodes (so none move), and cleared right after.
+    pub(crate) slotted_cache: Vec<crate::stylo::BlitzNode<'static>>,
 }
 
 /// A shadow root's own data.
@@ -107,6 +111,8 @@ pub(crate) struct ShadowRootData {
 /// Document-level shadow state.
 #[derive(Default)]
 pub(crate) struct ShadowDocState {
+    /// Live shadow roots.
+    pub(crate) roots: Vec<NodeId>,
     /// Hosts whose slot assignment must be recomputed before styling.
     pub(crate) dirty_hosts: Vec<NodeId>,
     /// Shadow roots whose sheet list changed.
@@ -353,6 +359,7 @@ impl DocumentMutator<'_> {
             }));
         }
         self.doc.nodes.add_shadow_root();
+        self.doc.shadow.roots.push(root);
         self.doc.nodes[host].shadow_mut().shadow_root = Some(root);
 
         // The host now renders its shadow tree: rebuild its boxes and restyle its light
@@ -531,6 +538,38 @@ impl BaseDocument {
         self.flush_shadow_styles();
     }
 
+    /// Fills (`on`) or empties the slots' `slotted_cache` around a style traversal.
+    pub(crate) fn set_slotted_caches(&mut self, on: bool) {
+        for i in 0..self.shadow.roots.len() {
+            let root = self.shadow.roots[i];
+            let Some(data) = self.nodes.get(root).and_then(|n| n.root_data()) else {
+                continue;
+            };
+            for slot in data.assigned_slots.clone() {
+                let cache = if on {
+                    let Some(shadow) = self.nodes.get(slot).and_then(|n| n.shadow.as_ref()) else {
+                        continue;
+                    };
+                    shadow
+                        .assigned_nodes
+                        .iter()
+                        .map(|id| {
+                            let node: *const Node = &self.nodes[*id];
+                            // SAFETY: the cache only lives through the style traversal,
+                            // during which no node is inserted or removed.
+                            crate::stylo::BlitzNode(unsafe { &*node })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if let Some(shadow) = self.nodes.get_mut(slot).and_then(|n| n.shadow.as_mut()) {
+                    shadow.slotted_cache = cache;
+                }
+            }
+        }
+    }
+
     /// Recomputes the slot assignment of every dirty host (before styling).
     pub(crate) fn flush_slot_assignment(&mut self) {
         while let Some(host) = self.shadow.dirty_hosts.pop() {
@@ -702,6 +741,27 @@ impl BaseDocument {
         let Some(shadow) = node.shadow.take() else {
             return;
         };
+        // Leave the slot it was assigned to, and unassign the nodes of a slot.
+        if let Some(slot) = shadow.assigned_slot {
+            if let Some(slot_shadow) = self.nodes.get_mut(slot).and_then(|n| n.shadow.as_mut()) {
+                if let Some(pos) = slot_shadow
+                    .assigned_nodes
+                    .iter()
+                    .position(|id| *id == node_id)
+                {
+                    slot_shadow.assigned_nodes.remove(pos);
+                    self.nodes[slot].insert_damage(ALL_DAMAGE);
+                    self.record_slot_change(slot);
+                }
+            }
+        }
+        for id in shadow.assigned_nodes {
+            if let Some(assigned) = self.nodes.get_mut(id) {
+                if assigned.assigned_slot_id() == Some(node_id) {
+                    assigned.shadow_mut().assigned_slot = None;
+                }
+            }
+        }
         if let Some(root) = shadow.shadow_root {
             self.drop_node_ignoring_parent_with(root, on_drop);
         }

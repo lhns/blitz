@@ -38,6 +38,19 @@ static PARALLEL_TRAVERSAL_LOCK: Mutex<()> = Mutex::new(());
 
 impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
+        // Slots follow the current light tree, and shadow roots' cascade data their
+        // current sheets, before the flat tree is styled.
+        #[cfg(feature = "shadow-dom")]
+        {
+            self.flush_shadow_state();
+            self.set_slotted_caches(true);
+        }
+        self.resolve_stylist_inner(now);
+        #[cfg(feature = "shadow-dom")]
+        self.set_slotted_caches(false);
+    }
+
+    fn resolve_stylist_inner(&mut self, now: f64) {
         style::thread_state::enter(ThreadState::LAYOUT);
 
         let guard = &self.guard;

@@ -1173,13 +1173,14 @@ impl BaseDocument {
     /// reference is removed. Tolerates already-removed ancestors (subtree
     /// teardown proceeds root-first) by giving up and returning `None`.
     fn nearest_surviving_element_ancestor(&self, node_id: NodeId) -> Option<NodeId> {
-        let mut current = self.get_node(node_id)?.parent;
+        // The flat tree, as hover and active chains are (shadow roots are skipped).
+        let mut current = self.get_node(node_id)?.flat_parent_id();
         while let Some(id) = current {
             let node = self.get_node(id)?;
             if node.is_element() && node.flags.is_in_document() {
                 return Some(id);
             }
-            current = node.parent;
+            current = node.flat_parent_id();
         }
         None
     }
@@ -1473,6 +1474,9 @@ impl BaseDocument {
             self.add_stylesheet_for_node(sheet, target_id);
             return;
         }
+        // Outside shadow trees a sheet is the owner's own (CSSOM may edit it).
+        #[cfg(feature = "shadow-dom")]
+        self.release_interned_style(target_id);
         let sheet = self.make_stylesheet(&css, Origin::Author);
         self.add_stylesheet_for_node(sheet, target_id);
     }

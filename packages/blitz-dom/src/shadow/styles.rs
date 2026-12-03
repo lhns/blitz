@@ -323,10 +323,12 @@ impl BaseDocument {
         let device = self.stylist.device();
         let quirks_mode = self.stylist.quirks_mode();
         let roots: Vec<NodeId> = self
-            .nodes
+            .shadow
+            .roots
             .iter()
-            .filter(|(_, n)| {
-                n.root_data().is_some_and(|data| {
+            .copied()
+            .filter(|root| {
+                self.nodes[*root].root_data().is_some_and(|data| {
                     data.styles.stylesheets.iter().any(|sheet| {
                         !data.styles.data.media_feature_affected_matches(
                             sheet,
@@ -337,7 +339,6 @@ impl BaseDocument {
                     })
                 })
             })
-            .map(|(id, _)| id)
             .collect();
         drop(guard);
         for root in roots {
@@ -469,6 +470,7 @@ impl BaseDocument {
         sheets.owner_root.retain(|_, r| *r != root);
         sheets.prune_cache = true;
         self.shadow.dirty_roots.retain(|r| *r != root);
+        self.shadow.roots.retain(|r| *r != root);
         self.nodes.remove_shadow_root();
     }
 
@@ -494,7 +496,15 @@ impl BaseDocument {
             let new_root = self.nodes[owner].containing_shadow_root_id();
             let old_root = self.shadow.sheets.owner_root.get(&owner).copied();
             if new_root != old_root {
-                self.add_stylesheet_for_node(sheet, owner);
+                // A `<style>` is re-read: interned in a shadow tree, its own sheet outside.
+                if self.nodes[owner]
+                    .data
+                    .is_element_with_tag_name(&local_name!("style"))
+                {
+                    self.process_style_element(owner);
+                } else {
+                    self.add_stylesheet_for_node(sheet, owner);
+                }
             }
         }
     }
@@ -530,7 +540,7 @@ impl BaseDocument {
         sheet
     }
 
-    fn release_interned_style(&mut self, owner: NodeId) {
+    pub(crate) fn release_interned_style(&mut self, owner: NodeId) {
         let sheets = &mut self.shadow.sheets;
         let Some((hash, sheet)) = sheets.owner_interned.remove(&owner) else {
             return;

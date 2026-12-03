@@ -154,24 +154,19 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
         // NOTE(Nico): I don't *think* external stylesheets should have HTML entities escaped
         // let escaped_css = html_escape::decode_html_entities(css);
 
-        let sheet = Stylesheet::from_bytes(
+        let loader = StylesheetLoader {
+            tx: self.tx.clone(),
+            doc_id: self.doc_id,
+            net_provider: self.data.net_provider.clone(),
+            shell_provider: self.shell_provider.clone(),
+            abort_signal: self.data.abort_signal.clone(),
+            import_depth: 0,
+        };
+        let sheet = parse_linked_stylesheet(
             &bytes,
-            self.data.source_url.clone().into(),
-            None,
-            None,
-            Origin::Author,
-            ServoArc::new(self.data.guard.wrap(MediaList::empty())),
-            self.data.guard.clone(),
-            Some(&StylesheetLoader {
-                tx: self.tx.clone(),
-                doc_id: self.doc_id,
-                net_provider: self.data.net_provider.clone(),
-                shell_provider: self.shell_provider.clone(),
-                abort_signal: self.data.abort_signal.clone(),
-                import_depth: 0,
-            }),
-            None, // error_reporter
-            QuirksMode::NoQuirks,
+            self.data.source_url.clone(),
+            &self.data.guard,
+            Some(&loader),
         );
 
         self.respond(
@@ -179,6 +174,48 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
             Ok(Resource::Css(DocumentStyleSheet(ServoArc::new(sheet)))),
         );
     }
+}
+
+/// Parses the bytes of a linked stylesheet.
+fn parse_linked_stylesheet(
+    bytes: &[u8],
+    url: Url,
+    guard: &SharedRwLock,
+    loader: Option<&dyn ServoStylesheetLoader>,
+) -> Stylesheet {
+    // Stylo drops rules using `:host-context()`, so rewrite it first.
+    #[cfg(feature = "shadow-dom")]
+    if bytes
+        .windows(12)
+        .any(|w| w.eq_ignore_ascii_case(b"host-context"))
+    {
+        let css = String::from_utf8_lossy(bytes);
+        if let Some(css) = crate::shadow::rewrite_host_context(&css) {
+            return Stylesheet::from_str(
+                &css,
+                url.into(),
+                Origin::Author,
+                ServoArc::new(guard.wrap(MediaList::empty())),
+                guard.clone(),
+                loader,
+                None,
+                QuirksMode::NoQuirks,
+                style::stylesheets::AllowImportRules::Yes,
+            );
+        }
+    }
+    Stylesheet::from_bytes(
+        bytes,
+        url.into(),
+        None,
+        None,
+        Origin::Author,
+        ServoArc::new(guard.wrap(MediaList::empty())),
+        guard.clone(),
+        loader,
+        None, // error_reporter
+        QuirksMode::NoQuirks,
+    )
 }
 
 /// Maximum depth of nested `@import` rules. Imports nested deeper than this
@@ -673,6 +710,21 @@ impl ImageHandler {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "shadow-dom")]
+    #[test]
+    fn linked_sheets_rewrite_host_context() {
+        let guard = style::shared_lock::SharedRwLock::new();
+        let url = url::Url::parse("https://example.com/a.css").unwrap();
+        let sheet = super::parse_linked_stylesheet(
+            b":host-context(.dark) p { color: red } p { color: blue }",
+            url,
+            &guard,
+            None,
+        );
+        let read = guard.read();
+        assert_eq!(sheet.contents(&read).rules(&read).len(), 2);
+    }
+
     use super::*;
     use parley::fontique::FontStyle as Fq;
     use style::stylesheets::AllowImportRules;
