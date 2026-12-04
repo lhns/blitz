@@ -1480,3 +1480,44 @@ fn replacing_a_sheet_at_the_cascade_limit_keeps_its_roots_styled() {
         assert_eq!(color(&doc, p), BLUE);
     }
 }
+
+/// The hooks skip their shadow checks while a document has no shadow root (pages without
+/// any pay nothing for the feature). The first root must still take effect on content
+/// styled before it, including `::part()` on an element that already had its `part`.
+#[test]
+fn first_shadow_root_after_a_style_pass() {
+    let (mut doc, body) = document(
+        "x-a::part(label) { color: rgb(0, 0, 255) } x-a { color: rgb(0, 128, 0) } \
+         span { color: rgb(255, 0, 0) }",
+    );
+    let (host, label, light) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "x-a", &[]);
+        let light = el(&mut m, "p", &[]);
+        m.append_children(host, &[light]);
+        let label = el(&mut m, "span", &[("part", "label")]);
+        m.append_children(body, &[host, label]);
+        (host, label, light)
+    };
+    doc.resolve(0.0);
+    assert!(!doc.has_shadow_roots());
+    // `::part()` reaches nothing in the document tree.
+    assert_eq!(color(&doc, label), RED);
+    assert_eq!(color(&doc, light), GREEN);
+
+    // The styled `span` moves into the first shadow root, with a slot for the `p`.
+    let slot = {
+        let mut m = doc.mutate();
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let sheet = style(&mut m, "::slotted(p) { color: rgb(0, 0, 0) }");
+        let slot = el(&mut m, "slot", &[]);
+        m.append_children(root, &[sheet, label, slot]);
+        slot
+    };
+    doc.resolve(0.0);
+    assert!(doc.has_shadow_roots());
+    assert_eq!(color(&doc, label), BLUE);
+    assert_eq!(color(&doc, light), BLACK);
+    assert_eq!(doc.assigned_slot(light), Some(slot));
+    assert_eq!(doc.composed_parent(light), Some(slot));
+}

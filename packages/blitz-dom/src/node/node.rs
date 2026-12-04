@@ -1045,6 +1045,7 @@ impl TextNodeData {
 // }
 
 impl Node {
+    #[inline]
     pub fn tree(&self) -> &crate::NodeTree {
         unsafe { &*self.tree }
     }
@@ -1066,6 +1067,17 @@ impl Node {
     #[inline]
     pub fn composed_children(&self) -> &[NodeId] {
         #[cfg(feature = "shadow-dom")]
+        if self.shadow.is_some() {
+            return self.composed_children_with_shadow();
+        }
+        &self.children
+    }
+
+    /// `composed_children` of a node with shadow state (out of line, so the common case
+    /// inlines to a field read).
+    #[cfg(feature = "shadow-dom")]
+    #[inline(never)]
+    fn composed_children_with_shadow(&self) -> &[NodeId] {
         if let Some(shadow) = &self.shadow {
             if let Some(root) = shadow.shadow_root {
                 return &self.with(root).children;
@@ -1084,23 +1096,45 @@ impl Node {
     #[inline]
     pub(crate) fn flat_parent_id(&self) -> Option<NodeId> {
         #[cfg(feature = "shadow-dom")]
-        if self.tree().shadow_root_count() > 0 && !self.flags.is_shadow_root() {
-            // `None` while a subtree is dropped and the parent is already gone.
-            let parent = self.tree().get(self.parent?)?;
-            if parent.flags.is_shadow_root() {
-                return parent.parent;
+        if self.has_shadow_roots_in_tree() {
+            return self.flat_parent_id_with_shadow();
+        }
+        self.parent
+    }
+
+    /// `flat_parent_id` in a document with shadow roots (out of line, so pages without
+    /// any pay one load and branch).
+    #[cfg(feature = "shadow-dom")]
+    #[inline(never)]
+    fn flat_parent_id_with_shadow(&self) -> Option<NodeId> {
+        if self.flags.is_shadow_root() {
+            return self.parent;
+        }
+        // `None` while a subtree is dropped and the parent is already gone.
+        let parent = self.tree().get(self.parent?)?;
+        if parent.flags.is_shadow_root() {
+            return parent.parent;
+        }
+        if let Some(shadow) = &parent.shadow {
+            if shadow.shadow_root.is_some() {
+                return self.shadow.as_ref().and_then(|s| s.assigned_slot);
             }
-            if let Some(shadow) = &parent.shadow {
-                if shadow.shadow_root.is_some() {
-                    return self.shadow.as_ref().and_then(|s| s.assigned_slot);
-                }
-                // Fallback content of a slot with assigned nodes is not in the flat tree.
-                if !shadow.assigned_nodes.is_empty() {
-                    return None;
-                }
+            // Fallback content of a slot with assigned nodes is not in the flat tree.
+            if !shadow.assigned_nodes.is_empty() {
+                return None;
             }
         }
         self.parent
+    }
+
+    /// Whether this node's document has any shadow root (always false without the
+    /// `shadow-dom` feature). The shadow-aware hooks take their fast path when it does not.
+    #[inline(always)]
+    pub(crate) fn has_shadow_roots_in_tree(&self) -> bool {
+        #[cfg(feature = "shadow-dom")]
+        return self.tree().shadow_root_count() > 0;
+        #[cfg(not(feature = "shadow-dom"))]
+        false
     }
 
     /// The node's first DOM child that is an element.

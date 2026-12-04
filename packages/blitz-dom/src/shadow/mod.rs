@@ -170,6 +170,9 @@ impl Node {
 
     #[inline]
     pub(crate) fn shadow_mut(&mut self) -> &mut ShadowData {
+        if self.shadow.is_none() {
+            self.tree().note_shadow_state();
+        }
         self.shadow.get_or_insert_with(Default::default)
     }
 
@@ -180,10 +183,16 @@ impl Node {
     }
 
     /// The nearest shadow root among the ancestors (None in the document tree).
+    #[inline]
     pub(crate) fn containing_shadow_root_id(&self) -> Option<NodeId> {
-        if self.tree().shadow_root_count() == 0 {
+        if !self.has_shadow_roots_in_tree() {
             return None;
         }
+        self.containing_shadow_root_id_slow()
+    }
+
+    #[inline(never)]
+    fn containing_shadow_root_id_slow(&self) -> Option<NodeId> {
         let mut current = self.parent;
         while let Some(id) = current {
             let node = self.with(id);
@@ -484,9 +493,19 @@ impl DocumentMutator<'_> {
 
 /// Bookkeeping hooks called by the mutator and the document.
 impl BaseDocument {
+    /// Whether the document has any shadow root. Walks that also visit shadow trees can
+    /// skip their per-node checks when it has none.
     #[inline]
-    pub(crate) fn has_shadow_roots(&self) -> bool {
+    pub fn has_shadow_roots(&self) -> bool {
         self.nodes.shadow_root_count() > 0
+    }
+
+    /// Whether any node of the document ever had shadow state (`Node::shadow`): a root, a
+    /// slot assignment or a custom state. Never cleared, so a walk that counts that state
+    /// may skip it on every node while this is false.
+    #[inline]
+    pub fn has_shadow_state(&self) -> bool {
+        self.has_shadow_roots() || self.nodes.shadow_state_seen()
     }
 
     fn mark_host_dirty(&mut self, host: NodeId) {
@@ -496,10 +515,15 @@ impl BaseDocument {
     }
 
     /// The child list of `parent` changed by inserting or removing the subtree `subtree`.
+    #[inline]
     pub(crate) fn shadow_note_child_list_change(&mut self, parent: NodeId, subtree: NodeId) {
-        if !self.has_shadow_roots() {
-            return;
+        if self.has_shadow_roots() {
+            self.shadow_note_child_list_change_slow(parent, subtree);
         }
+    }
+
+    #[inline(never)]
+    fn shadow_note_child_list_change_slow(&mut self, parent: NodeId, subtree: NodeId) {
         self.mark_host_context_dirty();
         let parent_node = &self.nodes[parent];
         let is_host = parent_node.shadow_root_id().is_some();
@@ -521,10 +545,15 @@ impl BaseDocument {
     }
 
     /// `remove_and_drop_all_children` emptied `parent`.
+    #[inline]
     pub(crate) fn shadow_note_children_cleared(&mut self, parent: NodeId, had_slot: bool) {
-        if !self.has_shadow_roots() {
-            return;
+        if self.has_shadow_roots() {
+            self.shadow_note_children_cleared_slow(parent, had_slot);
         }
+    }
+
+    #[inline(never)]
+    fn shadow_note_children_cleared_slow(&mut self, parent: NodeId, had_slot: bool) {
         self.mark_host_context_dirty();
         let parent_node = &self.nodes[parent];
         let is_host = parent_node.shadow_root_id().is_some();
@@ -558,10 +587,15 @@ impl BaseDocument {
 
     /// An attribute of `node` changed: `slot` on a host's child or `name` on a slot changes
     /// the assignment.
+    #[inline]
     pub(crate) fn shadow_note_attribute_change(&mut self, node: NodeId, attr: &LocalName) {
-        if !self.has_shadow_roots() {
-            return;
+        if self.has_shadow_roots() {
+            self.shadow_note_attribute_change_slow(node, attr);
         }
+    }
+
+    #[inline(never)]
+    fn shadow_note_attribute_change_slow(&mut self, node: NodeId, attr: &LocalName) {
         self.mark_host_context_dirty();
         if *attr == local_name!("slot") {
             if let Some(parent) = self.nodes[node].parent {

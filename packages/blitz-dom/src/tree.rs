@@ -44,6 +44,10 @@ pub struct NodeTree {
     /// Live shadow roots: lets the shadow-aware walks skip their checks on pages without any.
     #[cfg(feature = "shadow-dom")]
     shadow_root_count: usize,
+    /// Set once any node gets out-of-line shadow state (a root, a slot assignment, a custom
+    /// state), and never cleared: walks that count that state can skip it on pages without.
+    #[cfg(feature = "shadow-dom")]
+    shadow_state_seen: std::sync::atomic::AtomicBool,
 }
 
 impl NodeTree {
@@ -54,7 +58,23 @@ impl NodeTree {
             viewport_scroll: crate::Point::ZERO,
             #[cfg(feature = "shadow-dom")]
             shadow_root_count: 0,
+            #[cfg(feature = "shadow-dom")]
+            shadow_state_seen: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether any node ever had out-of-line shadow state (see [`crate::Node::shadow`]).
+    #[cfg(feature = "shadow-dom")]
+    #[inline]
+    pub(crate) fn shadow_state_seen(&self) -> bool {
+        self.shadow_state_seen
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "shadow-dom")]
+    pub(crate) fn note_shadow_state(&self) {
+        self.shadow_state_seen
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The number of live shadow roots.

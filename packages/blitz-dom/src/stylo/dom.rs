@@ -76,6 +76,7 @@ impl<'a> TDocument for BlitzNode<'a> {
 }
 
 impl NodeInfo for BlitzNode<'_> {
+    #[inline(always)]
     fn is_element(&self) -> bool {
         Node::is_element(self) && !self.flags.is_shadow_root()
     }
@@ -154,6 +155,7 @@ impl<'a> TNode for BlitzNode<'a> {
     // to travel upwards
     //
     // For the sake of this demo, we're just going to return the parent node ann
+    #[inline(always)]
     fn traversal_parent(&self) -> Option<Self::ConcreteElement> {
         // The flat tree: a shadow root's child inherits from the host, a slotted node from
         // its slot (see `Node::flat_parent_id`).
@@ -174,6 +176,7 @@ impl<'a> TNode for BlitzNode<'a> {
         self.id.as_u64() as usize
     }
 
+    #[inline(always)]
     fn as_element(&self) -> Option<Self::ConcreteElement> {
         match self.data {
             NodeData::Element { .. } if !self.flags.is_shadow_root() => Some(*self),
@@ -209,6 +212,7 @@ impl selectors::Element for BlitzNode<'_> {
         OpaqueElement::from_ptr(non_null)
     }
 
+    #[inline(always)]
     fn parent_element(&self) -> Option<Self> {
         // Selectors match against the light tree: no parent element under a shadow root,
         // the host for a slotted node.
@@ -218,6 +222,7 @@ impl selectors::Element for BlitzNode<'_> {
         TElement::traversal_parent(self)
     }
 
+    #[inline]
     fn parent_node_is_shadow_root(&self) -> bool {
         self.0
             .parent_node()
@@ -409,6 +414,7 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     #[cfg(feature = "shadow-dom")]
+    #[inline(always)]
     fn assigned_slot(&self) -> Option<Self> {
         self.0
             .assigned_slot_id()
@@ -529,6 +535,7 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     #[cfg(feature = "shadow-dom")]
+    #[inline]
     fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
         // Only filled during the style traversal (see `ShadowData::slotted_cache`).
         match &self.0.shadow {
@@ -537,7 +544,14 @@ impl<'a> TElement for BlitzNode<'a> {
         }
     }
 
+    // Stylo's default goes through an out-of-line call; on the hot path of every element.
+    #[inline(always)]
+    fn traversal_parent(&self) -> Option<Self> {
+        <Self as TNode>::traversal_parent(self)
+    }
+
     #[cfg(feature = "shadow-dom")]
+    #[inline(always)]
     fn inheritance_parent(&self) -> Option<Self> {
         // Inherit along the flat tree, while selectors see the light tree.
         TElement::traversal_parent(self)
@@ -577,12 +591,19 @@ impl<'a> TElement for BlitzNode<'a> {
         *self.element_state()
     }
 
+    #[inline]
     fn has_part_attr(&self) -> bool {
-        cfg!(feature = "shadow-dom") && self.0.attr(local_name!("part")).is_some()
+        // `::part()` only reaches elements in shadow trees: no attribute scan without roots.
+        cfg!(feature = "shadow-dom")
+            && self.0.has_shadow_roots_in_tree()
+            && self.0.attr(local_name!("part")).is_some()
     }
 
+    #[inline]
     fn exports_any_part(&self) -> bool {
-        cfg!(feature = "shadow-dom") && self.0.attr(local_name!("exportparts")).is_some()
+        cfg!(feature = "shadow-dom")
+            && self.0.has_shadow_roots_in_tree()
+            && self.0.attr(local_name!("exportparts")).is_some()
     }
 
     #[cfg(feature = "shadow-dom")]
@@ -768,6 +789,7 @@ impl<'a> TElement for BlitzNode<'a> {
         )
     }
 
+    #[inline(always)]
     fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         #[cfg(feature = "shadow-dom")]
         return self.0.shadow_root_id().map(|id| BlitzNode(self.0.with(id)));
@@ -775,6 +797,7 @@ impl<'a> TElement for BlitzNode<'a> {
         None
     }
 
+    #[inline(always)]
     fn containing_shadow(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         #[cfg(feature = "shadow-dom")]
         return self
@@ -920,6 +943,7 @@ pub(crate) struct Traverser<'a> {
 impl<'a> Iterator for Traverser<'a> {
     type Item = BlitzNode<'a>;
 
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         // The flat tree: a host's shadow children, a slot's assigned nodes.
         let node_id = self.parent.composed_children().get(self.child_index)?;
