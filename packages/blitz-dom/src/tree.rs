@@ -44,6 +44,9 @@ pub struct NodeTree {
     /// Live shadow roots: lets the shadow-aware walks skip their checks on pages without any.
     #[cfg(feature = "shadow-dom")]
     shadow_root_count: usize,
+    /// A shadow root was ever attached: every node carries `NodeFlags::IN_SHADOW_PAGE`.
+    #[cfg(feature = "shadow-dom")]
+    in_shadow_page: bool,
     /// Set once any node gets out-of-line shadow state (a root, a slot assignment, a custom
     /// state), and never cleared: walks that count that state can skip it on pages without.
     #[cfg(feature = "shadow-dom")]
@@ -58,6 +61,8 @@ impl NodeTree {
             viewport_scroll: crate::Point::ZERO,
             #[cfg(feature = "shadow-dom")]
             shadow_root_count: 0,
+            #[cfg(feature = "shadow-dom")]
+            in_shadow_page: false,
             #[cfg(feature = "shadow-dom")]
             shadow_state_seen: std::sync::atomic::AtomicBool::new(false),
         }
@@ -87,6 +92,12 @@ impl NodeTree {
     #[cfg(feature = "shadow-dom")]
     pub(crate) fn add_shadow_root(&mut self) {
         self.shadow_root_count += 1;
+        if !self.in_shadow_page {
+            self.in_shadow_page = true;
+            for node in self.map.values_mut() {
+                node.flags.insert(crate::node::NodeFlags::IN_SHADOW_PAGE);
+            }
+        }
     }
 
     #[cfg(feature = "shadow-dom")]
@@ -140,6 +151,14 @@ impl NodeTree {
 
     /// Insert a node constructed with knowledge of its own id.
     pub(crate) fn insert_with_key(&mut self, f: impl FnOnce(NodeId) -> Node) -> NodeId {
+        #[cfg(feature = "shadow-dom")]
+        if self.in_shadow_page {
+            return to_id(self.map.insert_with_key(|key| {
+                let mut node = f(to_id(key));
+                node.flags.insert(crate::node::NodeFlags::IN_SHADOW_PAGE);
+                node
+            }));
+        }
         to_id(self.map.insert_with_key(|key| f(to_id(key))))
     }
 

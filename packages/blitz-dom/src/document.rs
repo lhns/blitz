@@ -1275,13 +1275,14 @@ impl BaseDocument {
         id: NodeId,
         damage: style::selector_parser::RestyleDamage,
     ) {
+        let node = &mut self.nodes[id];
         #[cfg(feature = "shadow-dom")]
-        let id = if self.nodes[id].flags.is_shadow_root() {
-            self.nodes[id].parent.unwrap_or(id)
-        } else {
-            id
-        };
-        self.nodes[id].insert_damage(damage);
+        if node.flags.is_shadow_root() {
+            let host = node.parent.unwrap_or(id);
+            self.nodes[host].insert_damage(damage);
+            return;
+        }
+        node.insert_damage(damage);
     }
 
     pub(crate) fn drop_node_ignoring_parent(&mut self, node_id: NodeId) -> Option<Node> {

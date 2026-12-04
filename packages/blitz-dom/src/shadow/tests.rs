@@ -1521,3 +1521,31 @@ fn first_shadow_root_after_a_style_pass() {
     assert_eq!(doc.assigned_slot(light), Some(slot));
     assert_eq!(doc.composed_parent(light), Some(slot));
 }
+
+/// `IN_SHADOW_PAGE`, which lets the hooks skip the tree's root count, is on every node once a
+/// root was attached: nodes created before it and after it.
+#[test]
+fn the_first_root_flags_every_node() {
+    use crate::node::NodeFlags;
+    let (mut doc, body) = document("");
+    let (host, before) = {
+        let mut m = doc.mutate();
+        let host = el(&mut m, "div", &[]);
+        let before = el(&mut m, "p", &[]);
+        m.append_children(body, &[host, before]);
+        (host, before)
+    };
+    let flagged = |doc: &BaseDocument, id| doc.nodes[id].flags.contains(NodeFlags::IN_SHADOW_PAGE);
+    assert!(!flagged(&doc, before) && !flagged(&doc, body));
+    let (root, after) = {
+        let mut m = doc.mutate();
+        let root = m.attach_shadow(host, ShadowRootMode::Open).unwrap();
+        let after = el(&mut m, "span", &[]);
+        m.append_children(root, &[after]);
+        (root, after)
+    };
+    for id in [body, host, before, root, after] {
+        assert!(flagged(&doc, id), "{id:?}");
+    }
+    assert_eq!(doc.nodes[after].flat_parent_id(), Some(host));
+}

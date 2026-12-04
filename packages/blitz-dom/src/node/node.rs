@@ -66,6 +66,11 @@ bitflags! {
         /// which is not among the host's `children`, and which Stylo never sees as an element.
         #[cfg(feature = "shadow-dom")]
         const IS_SHADOW_ROOT = 0b00010000;
+        /// The node's tree has had a shadow root: set on every node when the first root is
+        /// attached and on every node created after. The shadow-aware hooks test it before
+        /// reading the tree's root count, so pages that never had a root skip that load.
+        #[cfg(feature = "shadow-dom")]
+        const IN_SHADOW_PAGE = 0b00100000;
     }
 }
 
@@ -1132,7 +1137,8 @@ impl Node {
     #[inline(always)]
     pub(crate) fn has_shadow_roots_in_tree(&self) -> bool {
         #[cfg(feature = "shadow-dom")]
-        return self.tree().shadow_root_count() > 0;
+        return self.flags.contains(NodeFlags::IN_SHADOW_PAGE)
+            && self.tree().shadow_root_count() > 0;
         #[cfg(not(feature = "shadow-dom"))]
         false
     }

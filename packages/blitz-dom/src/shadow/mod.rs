@@ -226,8 +226,12 @@ pub(crate) fn is_custom_element_name(name: &str) -> bool {
 }
 
 /// The `:defined` state of a new element: every element that is not a custom element.
+/// Static atoms (the names html5ever knows) are never custom element names: the hyphenated
+/// ones are the spec's reserved names (`font-face`, `annotation-xml`, ...). Checking that
+/// first spares the parser a string scan per element.
+#[inline]
 pub(crate) fn initial_defined_state(name: &QualName) -> ElementState {
-    if name.ns == ns!(html) && is_custom_element_name(&name.local) {
+    if name.ns == ns!(html) && !name.local.is_static() && is_custom_element_name(&name.local) {
         ElementState::empty()
     } else {
         ElementState::DEFINED
