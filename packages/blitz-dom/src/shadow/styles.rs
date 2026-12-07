@@ -382,6 +382,28 @@ impl BaseDocument {
         self.shadow.sheets.live_count()
     }
 
+    /// The top-level rules of constructed sheet `id`, each serialized from the parsed sheet
+    /// (`cssRules[i].cssText`), so an embedder need not keep the text it gave
+    /// [`DocumentMutator::replace_sheet`]. Rules the parser dropped are not there. `None` for
+    /// an unknown or released sheet.
+    pub fn sheet_rule_texts(&self, id: SheetId) -> Option<Vec<String>> {
+        use style::shared_lock::ToCssWithGuard;
+        use style::stylesheets::StylesheetInDocument;
+        let sheet = self.shadow.sheets.get(id).filter(|s| !s.released)?;
+        let guard = self.guard.read();
+        let rules = sheet.sheet.0.contents(&guard).rules(&guard);
+        Some(
+            rules
+                .iter()
+                .map(|rule| {
+                    let mut text = style_traits::CssStringWriter::new();
+                    let _ = rule.to_css(&guard, &mut text);
+                    text.to_string()
+                })
+                .collect(),
+        )
+    }
+
     /// The cascade data of a shadow root (shared between roots with the same sheets).
     pub fn shadow_root_cascade_data(
         &self,

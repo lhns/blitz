@@ -521,6 +521,23 @@ fn constructed_sheets_share_cascade_data() {
 }
 
 #[test]
+fn a_sheet_gives_its_rules_back_serialized() {
+    let (mut doc, _) = document("");
+    let sheet = doc.mutate().create_sheet().unwrap();
+    assert_eq!(doc.sheet_rule_texts(sheet), Some(Vec::new()));
+    let css = "p{color:red}\n@media (min-width: 10px) { b { top: 1px } }\n%% { top: 1px }\ni { width: 2px }";
+    doc.mutate().replace_sheet(sheet, css).unwrap();
+    let rules = doc.sheet_rule_texts(sheet).unwrap();
+    assert_eq!(rules.len(), 3, "{rules:?}");
+    assert_eq!(rules[0], "p { color: red; }");
+    // Serialized text parses to the same rules.
+    doc.mutate().replace_sheet(sheet, &rules.join("\n")).unwrap();
+    assert_eq!(doc.sheet_rule_texts(sheet).unwrap(), rules);
+    doc.mutate().release_sheet(sheet);
+    assert_eq!(doc.sheet_rule_texts(sheet), None);
+}
+
+#[test]
 fn constructed_sheets_are_bounded() {
     let (mut doc, _) = document("");
     let mut m = doc.mutate();
