@@ -421,8 +421,11 @@ impl BaseDocument {
                     {
                         continue;
                     }
-                    let set =
-                        self.source_set(child, Some(srcset), el.attr(local_name!("sizes")), None);
+                    // A source without `sizes` takes the img's ("update the source set").
+                    let sizes = el
+                        .attr(local_name!("sizes"))
+                        .or_else(|| img.attr(local_name!("sizes")));
+                    let set = self.source_set(child, Some(srcset), sizes, None);
                     if !set.candidates.is_empty() {
                         return Some(set);
                     }
@@ -952,7 +955,7 @@ mod doc_tests {
         assert_eq!(t.doc.current_image_src(img), None);
         t.resize(1200);
         assert_eq!(t.fetched(), ["wide.jpg"]);
-        // A source with sizes: its own, not the img's.
+        // A source with sizes: its own, not the img's; without: the img's.
         let mut t = doc(1024, 1.0);
         let picture = t.el("picture", &[]);
         let s = t.el("source", &[("srcset", WIDTHS), ("sizes", "240px")]);
@@ -960,6 +963,10 @@ mod doc_tests {
         t.add(Some(picture), &[s, img]);
         t.add(None, &[picture]);
         assert_eq!(t.fetched(), ["w240.jpg"]);
+        t.doc.mutate().clear_attribute(s, attr("sizes"));
+        assert_eq!(t.fetched(), ["w1024.jpg"]);
+        t.doc.mutate().set_attribute(img, attr("sizes"), "400px");
+        assert_eq!(t.fetched(), ["w480.jpg"]);
     }
 
     #[test]

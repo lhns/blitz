@@ -609,9 +609,11 @@ impl DocumentMutator<'_> {
             self.load_iframe(node_id);
         } else if node_is_in_document
             && ((tag, attr) == tag_and_attr!("img", "srcset")
-                || (tag, attr) == tag_and_attr!("img", "sizes"))
+                || (tag, attr) == tag_and_attr!("img", "sizes")
+                || (tag, attr) == tag_and_attr!("img", "src"))
         {
-            // Back to the rest of the source set, or to `src` alone.
+            // Back to the rest of the source set, or to `src` alone. (A plain `<img>` whose
+            // `src` goes keeps its image: `load_image` finds nothing to load.)
             self.load_image(node_id);
         } else if node_is_in_document && is_source_selection_attr(tag, attr) {
             self.reselect_picture_of(node_id);
