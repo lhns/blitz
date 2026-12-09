@@ -107,11 +107,18 @@ impl BaseDocument {
         abort_signal: AbortSignal,
     ) {
         let config = self.iframe_document_config(node_id, base_url, abort_signal);
-        let sub_doc = self
+        #[cfg_attr(not(feature = "svg"), allow(unused_mut))]
+        let mut sub_doc = self
             .html_parser_provider
             .clone()
             .parse_document(html, config);
+        // Its inline `<svg>` within the same limits as the parent's.
+        #[cfg(feature = "svg")]
+        {
+            sub_doc.inner_mut().svg_limits = self.svg_limits;
+        }
         self.set_sub_document(node_id, sub_doc);
+
         self.shell_provider.request_redraw();
     }
 

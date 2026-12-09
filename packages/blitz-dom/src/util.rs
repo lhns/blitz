@@ -259,7 +259,28 @@ pub(crate) fn parse_svg_within(
         budget: limits.map(|l| Arc::clone(&l.budget)),
         ..Default::default()
     };
-    let svg = crate::node::SvgImageData::from_data(source, &options)?;
+    // The XML tree is parsed first and held through the conversion: charged while it is.
+    // SVGZ is decompressed by the embedder, within its own limit.
+    let xml = match limits {
+        Some(limits) => {
+            if source.starts_with(&[0x1f, 0x8b]) {
+                limits.budget.charge(0, u64::MAX);
+                return Err(usvg::Error::ElementsLimitReached);
+            }
+            let text = std::str::from_utf8(source).map_err(|_| usvg::Error::NotAnUtf8Str)?;
+            let xml = SvgBudget::xml_bytes(text);
+            if !limits.budget.charge(0, xml) {
+                return Err(usvg::Error::ElementsLimitReached);
+            }
+            xml
+        }
+        None => 0,
+    };
+    let svg = crate::node::SvgImageData::from_data(source, &options);
+    if let Some(limits) = limits {
+        limits.budget.refund(xml);
+    }
+    let svg = svg?;
     if let Some(limits) = limits {
         if !svg.tree.patterns().is_empty() {
             limits.budget.charge(0, u64::MAX);
@@ -365,6 +386,24 @@ mod svg_tests {
         let icon = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#;
         assert!(super::with_svg_limits(l.clone(), || parse_svg(icon, None)).is_ok());
         assert!(l.budget.nodes() == 1 && l.budget.bytes() > 0);
+    }
+
+    #[test]
+    fn the_xml_tree_is_charged_before_it_is_parsed() {
+        // roxmltree reserves a node per `<` and an attribute per `=`, even in a comment:
+        // 72 MB for 1 MB.
+        let src = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><!--{}--></svg>",
+            "=".repeat(1 << 20)
+        );
+        let l = limits(16 << 20);
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(src.as_bytes(), None)).is_err());
+        assert!(l.budget.exceeded());
+        // Given back once parsed: what is charged is what the tree holds.
+        let l = limits(16 << 20);
+        let icon = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#;
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(icon, None)).is_ok());
+        assert!(l.budget.bytes() < l.budget.peak());
     }
 
     #[test]
