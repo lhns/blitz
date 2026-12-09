@@ -68,6 +68,12 @@ pub struct DocumentConfig {
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub subdocument_depth: usize,
+    /// The device pixel ratio responsive images (`srcset`, `<picture>`) are chosen for.
+    /// Defaults to the viewport's scale; set it when the embedder rasterizes at another ratio.
+    pub image_pixel_ratio: Option<f32>,
+    /// Whether the embedder decodes images of a MIME type (lower case, no parameters), for
+    /// `<source type>`. Defaults to [`crate::responsive::default_image_type`].
+    pub image_types: Option<fn(&str) -> bool>,
     /// Devtools provider notified of DOM mutations (e.g. by a remote inspector)
     #[cfg(feature = "devtools")]
     pub devtools_provider: Option<Arc<dyn DevtoolsProvider>>,
@@ -89,6 +95,8 @@ impl Default for DocumentConfig {
             incremental: None,
             abort_signal: None,
             subdocument_depth: 0,
+            image_pixel_ratio: None,
+            image_types: None,
             #[cfg(feature = "devtools")]
             devtools_provider: None,
         }

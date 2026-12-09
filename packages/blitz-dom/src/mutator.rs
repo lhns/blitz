@@ -61,6 +61,18 @@ enum SpecialOp {
     UnloadCustomWidget(NodeId),
 }
 
+/// An attribute of a `<source>` that its `<picture>`'s image selection reads.
+fn is_source_selection_attr(tag: &LocalName, attr: &LocalName) -> bool {
+    *tag == local_name!("source")
+        && matches!(
+            *attr,
+            local_name!("srcset")
+                | local_name!("sizes")
+                | local_name!("media")
+                | local_name!("type")
+        )
+}
+
 pub struct DocumentMutator<'doc> {
     /// Document is public as an escape hatch, but users of this API should ideally avoid using it
     /// and prefer exposing additional functionality in DocumentMutator.
@@ -461,6 +473,8 @@ impl DocumentMutator<'_> {
         if (tag, attr) == tag_and_attr!("input", "checked") {
             set_input_checked_state(element, value.to_string());
         } else if (tag, attr) == tag_and_attr!("img", "src")
+            || (tag, attr) == tag_and_attr!("img", "srcset")
+            || (tag, attr) == tag_and_attr!("img", "sizes")
             || (cfg!(feature = "svg")
                 && element.name.ns == ns!(svg)
                 && matches!(&**tag, "image" | "feImage")
@@ -469,6 +483,8 @@ impl DocumentMutator<'_> {
             self.load_image(node_id);
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
+        } else if is_source_selection_attr(tag, attr) {
+            self.reselect_picture_of(node_id);
         } else if (tag, attr) == tag_and_attr!("link", "href")
             || (tag, attr) == tag_and_attr!("link", "rel")
         {
@@ -591,6 +607,16 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
+        } else if node_is_in_document
+            && ((tag, attr) == tag_and_attr!("img", "srcset")
+                || (tag, attr) == tag_and_attr!("img", "sizes")
+                || (tag, attr) == tag_and_attr!("img", "src"))
+        {
+            // Back to the rest of the source set, or to `src` alone. (A plain `<img>` whose
+            // `src` goes keeps its image: `load_image` finds nothing to load.)
+            self.load_image(node_id);
+        } else if node_is_in_document && is_source_selection_attr(tag, attr) {
+            self.reselect_picture_of(node_id);
         }
     }
 
@@ -659,6 +685,7 @@ impl DocumentMutator<'_> {
                 );
             }
             self.maybe_record_node(parent_id);
+            self.picture_children_changed(parent_id);
         }
     }
 
@@ -701,6 +728,7 @@ impl DocumentMutator<'_> {
             }
 
             self.maybe_record_node(parent_id);
+            self.picture_children_changed(parent_id);
         }
 
         node
@@ -1070,6 +1098,7 @@ impl DocumentMutator<'_> {
         }
 
         self.maybe_record_node(parent_id);
+        self.picture_children_changed(parent_id);
     }
 
     /// The nearest preceding sibling of `node_id` in `parent_id`'s children
@@ -1403,6 +1432,10 @@ impl<'doc> DocumentMutator<'doc> {
                     return;
                 };
 
+                if element.name.local == local_name!("img") {
+                    doc.responsive_images.remove(&node_id);
+                }
+
                 match &element.special_data {
                     SpecialElementData::SubDocument(_) => {
                         self.eager_op_queue
@@ -1548,6 +1581,12 @@ impl<'doc> DocumentMutator<'doc> {
         let Some(element) = self.doc.nodes[target_id].element_data() else {
             return;
         };
+        if element.name.ns == ns!(html) && self.doc.update_responsive_image(target_id, false) {
+            return;
+        }
+        let Some(element) = self.doc.nodes[target_id].element_data() else {
+            return;
+        };
         let raw_src = if element.name.ns == ns!(svg) {
             // usvg resolves `data:` URLs and `#fragment` references itself
             element
@@ -1576,6 +1615,41 @@ impl<'doc> DocumentMutator<'doc> {
         }
 
         self.doc.fetch_image(src, target_id, ImageType::Image);
+    }
+
+    /// A `<source>` of a `<picture>` changed: its images choose again.
+    fn reselect_picture_of(&mut self, source_id: NodeId) {
+        if let Some(picture) = self.doc.nodes[source_id].parent {
+            self.picture_children_changed(picture);
+        }
+    }
+
+    /// The children of `parent` changed: if it is a `<picture>` in the document, its images
+    /// choose again (HTML's "relevant mutations").
+    fn picture_children_changed(&mut self, parent_id: NodeId) {
+        let Some(parent) = self.doc.get_node(parent_id) else {
+            return;
+        };
+        if !parent.flags.is_in_document()
+            || !parent
+                .data
+                .is_element_with_tag_name(&local_name!("picture"))
+        {
+            return;
+        }
+        let imgs: Vec<NodeId> = parent
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| {
+                self.doc.nodes[c]
+                    .data
+                    .is_element_with_tag_name(&local_name!("img"))
+            })
+            .collect();
+        for img in imgs {
+            self.load_image(img);
+        }
     }
 
     fn load_iframe(&mut self, target_id: NodeId) {
