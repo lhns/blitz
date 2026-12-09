@@ -1,7 +1,6 @@
 use crate::NodeTree;
 use crate::events::{DragMode, EventQueue, WheelGesture, handle_dom_event};
 use crate::layout::construct::ConstructionTask;
-use crate::layout::damage::ALL_DAMAGE;
 use crate::mutator::ViewportMut;
 use crate::net::{
     ImageHandler, Resource, ResourceHandler, ResourceLoadResponse, StylesheetHandler,
@@ -405,6 +404,14 @@ pub struct BaseDocument {
     /// Value is a list of (node_id, image_type) pairs waiting for the image.
     pub(crate) pending_images: HashMap<String, Vec<(NodeId, ImageType)>>,
 
+    /// The source each responsive `<img>` (a `srcset`, or in a `<picture>`) chose
+    /// (`responsive.rs`).
+    pub(crate) responsive_images: HashMap<NodeId, crate::responsive::Selected>,
+    /// [`DocumentConfig::image_pixel_ratio`].
+    pub(crate) image_pixel_ratio: Option<f32>,
+    /// [`DocumentConfig::image_types`].
+    pub(crate) image_types: fn(&str) -> bool,
+
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
     /// the style traversal and by pseudo-element box construction).
@@ -580,6 +587,11 @@ impl BaseDocument {
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
+            responsive_images: HashMap::new(),
+            image_pixel_ratio: config.image_pixel_ratio,
+            image_types: config
+                .image_types
+                .unwrap_or(crate::responsive::default_image_type),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
@@ -1756,24 +1768,20 @@ impl BaseDocument {
 
         // Apply to all waiting nodes
         for (node_id, image_type) in waiting_nodes {
-            let Some(node) = self.get_node_mut(node_id) else {
+            if self.get_node(node_id).is_none() {
                 continue;
-            };
+            }
 
             match image_type {
                 ImageType::Image => {
-                    let element = node.element_data_mut().unwrap();
-                    #[cfg(feature = "custom-widget")]
-                    if element.custom_widget_data().is_some() {
+                    // The page may have switched the image since it was requested.
+                    if self.wanted_density(node_id, url).is_none() {
                         continue;
                     }
-                    element.special_data = SpecialElementData::Image(Box::new(image.clone()));
-
-                    // Clear layout cache
-                    node.clear_layout_cache();
-                    node.insert_damage(ALL_DAMAGE);
+                    self.show_image(node_id, &image);
                 }
                 ImageType::Background(idx) | ImageType::Mask(idx) => {
+                    let node = &mut self.nodes[node_id];
                     let layer_image = node.element_data_mut().and_then(|el| {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
@@ -2622,6 +2630,12 @@ impl BaseDocument {
         let viewport_units_changed =
             old_viewport_size != device.au_viewport_size() && device.used_viewport_size();
         self.restyle_for_device_change(viewport_units_changed);
+
+        if changes.intersects(DeviceChanges::VIEWPORT_SIZE | DeviceChanges::SCALE)
+            && !self.responsive_images.is_empty()
+        {
+            self.reselect_images();
+        }
 
         // Text is shaped at a specific scale factor, so cached inline layouts
         // must be invalidated when the scale changes, as must every node's
