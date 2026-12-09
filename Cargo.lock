@@ -974,6 +974,7 @@ dependencies = [
  "icu_properties",
  "icu_segmenter",
  "image",
+ "imagesize",
  "keyboard-types",
  "kurbo",
  "linebender_resource_handle",
@@ -8291,8 +8292,7 @@ checksum = "0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb"
 [[package]]
 name = "svgtypes"
 version = "0.16.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f12b12995e3638c70618c1facb1ce65302f6a6f706b675f07c58a5d7391120e"
+source = "git+https://github.com/lhns/resvg?rev=a1130ccd794d0a26b5e858261aef70ca9ed1037c#a1130ccd794d0a26b5e858261aef70ca9ed1037c"
 dependencies = [
  "kurbo",
  "siphasher",
@@ -9156,8 +9156,7 @@ dependencies = [
 [[package]]
 name = "usvg"
 version = "0.50.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802"
+source = "git+https://github.com/lhns/resvg?rev=a1130ccd794d0a26b5e858261aef70ca9ed1037c#a1130ccd794d0a26b5e858261aef70ca9ed1037c"
 dependencies = [
  "base64 0.23.1",
  "data-url",

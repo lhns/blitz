@@ -21,7 +21,7 @@ default = [
 ]
 custom-widget = ["dep:anyrender", "accessibility"]
 tracing = ["dep:tracing"]
-svg = ["dep:usvg", "dep:svgtypes", "dep:png"]
+svg = ["dep:usvg", "dep:svgtypes", "dep:png", "dep:imagesize"]
 # Inline `<svg>` icons made only of `<path>` and `<g>`, filled without usvg (node/svg_path.rs).
 # `svg` takes precedence when both are on.
 svg-path = []
@@ -99,6 +99,9 @@ rayon = { workspace = true }
 image = { workspace = true }
 usvg = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
+# The size of a raster inside an SVG, whatever formats `image` decodes (usvg's own choice).
+imagesize = { version = "0.15.0", optional = true }
+
 svgtypes = { workspace = true, optional = true }
 wuff = { workspace = true, optional = true }
 html-escape = { workspace = true }

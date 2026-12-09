@@ -308,6 +308,11 @@ parley = { git = "https://github.com/lhns/parley", rev = "d65fb091e4dd0617bb83b4
 parley_engine = { git = "https://github.com/lhns/parley", rev = "d65fb091e4dd0617bb83b49eea371a6b3547fe83" }
 fontique = { git = "https://github.com/lhns/parley", rev = "d65fb091e4dd0617bb83b49eea371a6b3547fe83" }
 parley_data = { git = "https://github.com/lhns/parley", rev = "d65fb091e4dd0617bb83b49eea371a6b3547fe83" }
+# Our usvg fork (embedded-browser ADR 0009): `Options::budget`. svgtypes comes from the same
+# repository, so it is patched too, to keep one copy.
+usvg = { git = "https://github.com/lhns/resvg", rev = "a1130ccd794d0a26b5e858261aef70ca9ed1037c" }
+svgtypes = { git = "https://github.com/lhns/resvg", rev = "a1130ccd794d0a26b5e858261aef70ca9ed1037c" }
+
 
 # [patch.crates-io]
 # anyrender = { path = "../anyrender/crates/anyrender" }

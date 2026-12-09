@@ -474,8 +474,12 @@ fn collect_layout_children_with_wrap(
                 doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
             });
 
-            match crate::util::parse_svg(outer_html.as_bytes(), Some((&doc.url, &doc.image_cache)))
-            {
+            let limits = doc.svg_limits.map(|f| f(doc, container_node_id));
+            match crate::util::parse_svg_within(
+                outer_html.as_bytes(),
+                Some((&doc.url, &doc.image_cache)),
+                limits.as_ref(),
+            ) {
                 Ok(svg) => {
                     doc.get_node_mut(container_node_id)
                         .unwrap()

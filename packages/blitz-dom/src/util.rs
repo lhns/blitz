@@ -41,6 +41,7 @@ pub fn decode_font_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
 
 #[cfg(feature = "svg")]
 use std::sync::{Arc, LazyLock};
+
 #[cfg(feature = "svg")]
 use usvg::fontdb;
 #[cfg(feature = "svg")]
@@ -165,6 +166,8 @@ pub fn walk_tree(indent: usize, node: &Node) {
 /// load external resources, as browsers render them in "secure animated mode".
 ///
 /// Either way usvg never reads a local file.
+///
+/// SVG images are parsed within the limits [`with_svg_limits`] set, if any.
 #[cfg(feature = "svg")]
 pub(crate) fn parse_svg(
     source: &[u8],
@@ -173,18 +176,117 @@ pub(crate) fn parse_svg(
         &std::collections::HashMap<String, crate::node::ImageData>,
     )>,
 ) -> Result<crate::node::SvgImageData, usvg::Error> {
+    let limits = SVG_LIMITS.with_borrow(|l| l.clone());
+    parse_svg_within(source, images, limits.as_ref())
+}
+
+/// The budget usvg charges an SVG's tree to, nested SVG images included (embedded-browser
+/// patch).
+#[cfg(feature = "svg")]
+pub use usvg::Budget as SvgBudget;
+
+/// What one SVG may build (embedded-browser patch): set for SVG images with
+/// [`with_svg_limits`], for inline `<svg>` with [`BaseDocument::set_svg_limits`].
+///
+/// With limits, an SVG also fails when it uses a `<pattern>` (anyrender_svg renders each
+/// tile at its size, whatever the budget) and leaves out a `data:` raster with more than
+/// `image_pixels` pixels; the pixels of the others are charged, as they are decoded at every
+/// paint. A failed SVG spends its budget, so [`SvgBudget::exceeded`] tells it apart.
+///
+/// [`BaseDocument::set_svg_limits`]: crate::BaseDocument::set_svg_limits
+#[cfg(feature = "svg")]
+#[derive(Clone)]
+pub struct SvgLimits {
+    pub budget: Arc<SvgBudget>,
+    pub image_pixels: u64,
+}
+
+#[cfg(feature = "svg")]
+thread_local! {
+    static SVG_LIMITS: std::cell::RefCell<Option<SvgLimits>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with SVG images (`<img src="x.svg">`, CSS images) parsed on this thread within
+/// `limits` (embedded-browser patch). An image handler parses what it is handed in
+/// [`NetHandler::bytes`](blitz_traits::net::NetHandler::bytes), so call it there.
+#[cfg(feature = "svg")]
+pub fn with_svg_limits<R>(limits: SvgLimits, f: impl FnOnce() -> R) -> R {
+    let old = SVG_LIMITS.replace(Some(limits));
+    let r = f();
+    SVG_LIMITS.set(old);
+    r
+}
+
+/// [`parse_svg`] within `limits`, if any.
+#[cfg(feature = "svg")]
+pub(crate) fn parse_svg_within(
+    source: &[u8],
+    images: Option<(
+        &crate::url::DocumentUrl,
+        &std::collections::HashMap<String, crate::node::ImageData>,
+    )>,
+    limits: Option<&SvgLimits>,
+) -> Result<crate::node::SvgImageData, usvg::Error> {
+    let default_data = usvg::ImageHrefResolver::default_data_resolver();
+    let resolve_data: usvg::ImageHrefDataResolverFn = match limits.cloned() {
+        None => default_data,
+        Some(limits) => Box::new(move |mime, data, opts| {
+            let kind = default_data(mime, data, opts)?;
+            charge_image(&kind, &limits).then_some(kind)
+        }),
+    };
+    let string_limits = limits.cloned();
     let options = usvg::Options {
         fontdb: Arc::clone(&*FONT_DB),
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_data,
             resolve_string: Box::new(move |href, _| {
                 let (base_url, image_cache) = images?;
-                svg_image_kind(image_cache.get(base_url.resolve_relative(href)?.as_str())?)
+                let kind =
+                    svg_image_kind(image_cache.get(base_url.resolve_relative(href)?.as_str())?)?;
+                match &string_limits {
+                    // A copy of a loaded image, built outside usvg: charged here.
+                    Some(limits) => {
+                        if let usvg::ImageKind::SVG(tree) = &kind {
+                            limits.budget.charge_tree(tree.root());
+                        }
+                        charge_image(&kind, limits).then_some(kind)
+                    }
+                    None => Some(kind),
+                }
             }),
         },
+        budget: limits.map(|l| Arc::clone(&l.budget)),
         ..Default::default()
     };
-    crate::node::SvgImageData::from_data(source, &options)
+    let svg = crate::node::SvgImageData::from_data(source, &options)?;
+    if let Some(limits) = limits {
+        if !svg.tree.patterns().is_empty() {
+            limits.budget.charge(0, u64::MAX);
+            return Err(usvg::Error::ElementsLimitReached);
+        }
+    }
+    Ok(svg)
+}
+
+/// Whether an image inside an SVG is within `limits`: a raster's pixels are charged (decoded
+/// at every paint) and capped; an SVG must not use a pattern. Spends the budget if not.
+#[cfg(feature = "svg")]
+fn charge_image(kind: &usvg::ImageKind, limits: &SvgLimits) -> bool {
+    let ok = match kind {
+        usvg::ImageKind::SVG(tree) => tree.patterns().is_empty(),
+        usvg::ImageKind::JPEG(data)
+        | usvg::ImageKind::PNG(data)
+        | usvg::ImageKind::GIF(data)
+        | usvg::ImageKind::WEBP(data) => imagesize::blob_size(data)
+            .ok()
+            .map(|s| (s.width as u64).saturating_mul(s.height as u64))
+            .is_some_and(|px| px <= limits.image_pixels && limits.budget.charge(0, 8 * px)),
+    };
+    if !ok {
+        limits.budget.charge(0, u64::MAX);
+    }
+    ok
 }
 
 /// A loaded image as an image usvg can render
@@ -232,6 +334,84 @@ impl ToColorColor for AbsoluteColor {
 #[cfg(all(test, feature = "svg"))]
 mod svg_tests {
     use super::parse_svg;
+
+    fn limits(max_bytes: u64) -> super::SvgLimits {
+        super::SvgLimits {
+            budget: std::sync::Arc::new(super::SvgBudget::new(50_000, max_bytes)),
+            image_pixels: 64,
+        }
+    }
+
+    #[test]
+    fn svg_images_are_parsed_within_the_limits() {
+        // 10^4 copies of a rect: over 64 KB.
+        let mut chain = String::new();
+        for i in 1..=4 {
+            chain += &format!(
+                "<g id='g{i}'>{}</g>",
+                format!("<use href='#g{}'/>", i - 1).repeat(10)
+            );
+        }
+        let src = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><defs><rect id='g0' width='1' height='1'/>{chain}</defs><use href='#g4'/></svg>"
+        );
+        let l = limits(64 << 10);
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(src.as_bytes(), None)).is_err());
+        assert!(l.budget.exceeded());
+        // Without limits it parses, as upstream.
+        assert!(parse_svg(src.as_bytes(), None).is_ok());
+        // A small one is charged what it builds.
+        let l = limits(64 << 10);
+        let icon = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#;
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(icon, None)).is_ok());
+        assert!(l.budget.nodes() == 1 && l.budget.bytes() > 0);
+    }
+
+    #[test]
+    fn patterns_and_large_data_rasters_spend_the_limits() {
+        let pattern = br#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><pattern id="p" width="4000" height="4000" patternUnits="userSpaceOnUse"><rect width="9" height="9"/></pattern><rect width="9" height="9" fill="url(#p)"/></svg>"#;
+        let l = limits(1 << 20);
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(pattern, None)).is_err());
+        assert!(l.budget.exceeded());
+        assert!(parse_svg(pattern, None).is_ok());
+        // A 16 x 16 PNG in an `<image>`: over 64 pixels.
+        let mut png = Vec::new();
+        let mut enc = png::Encoder::new(&mut png, 16, 16);
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&[0; 16 * 16 * 4])
+            .unwrap();
+        let b64 = base64(&png);
+        let src = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><image width='9' height='9' href='data:image/png;base64,{b64}'/></svg>"
+        );
+        let l = limits(1 << 20);
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(src.as_bytes(), None)).is_err());
+        let mut l = limits(1 << 20);
+        l.image_pixels = 256;
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(src.as_bytes(), None)).is_ok());
+        // Its pixels, decoded at every paint, are charged.
+        assert!(l.budget.bytes() >= 8 * 256);
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in data.chunks(3) {
+            let n = u32::from(c[0]) << 16
+                | u32::from(*c.get(1).unwrap_or(&0)) << 8
+                | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                out.push(if i <= c.len() {
+                    A[(n >> (18 - 6 * i) & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
 
     #[test]
     fn svg_without_xmlns_parses() {
