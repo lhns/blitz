@@ -285,7 +285,10 @@ impl BaseDocument {
 
     /// The URL a responsive image shows or is loading (`currentSrc`), if the node is one.
     pub fn current_image_src(&self, node_id: NodeId) -> Option<&str> {
-        self.responsive_images.get(&node_id).map(|s| s.url.as_str())
+        self.responsive_images
+            .get(&node_id)
+            .map(|s| s.url.as_str())
+            .filter(|u| !u.is_empty())
     }
 
     /// Whether `node_id` is a responsive image: an `<img>` with a `srcset` or in a `<picture>`.
@@ -464,8 +467,16 @@ impl BaseDocument {
             })
         });
         let Some(mut next) = chosen else {
-            // Nothing to show: the image stays as it was, as for a removed `src`.
-            self.responsive_images.remove(&img_id);
+            // Nothing to show: the image stays as it was, as for a removed `src`. The entry
+            // (with no URL) keeps the node in line for a viewport change.
+            self.responsive_images.insert(
+                img_id,
+                Selected {
+                    url: String::new(),
+                    density: 1.0,
+                    set: img_id,
+                },
+            );
             return true;
         };
         if let Some(current) = self.responsive_images.get(&img_id) {
@@ -926,6 +937,21 @@ mod doc_tests {
         // Wider than 1100 px nothing matches: the img's own src (art direction switches).
         t.resize(1200);
         assert_eq!(t.fetched(), ["fallback.png"]);
+
+        // A picture with nothing to show yet still follows the viewport.
+        let mut t = doc(1024, 1.0);
+        let picture = t.el("picture", &[]);
+        let s = t.el(
+            "source",
+            &[("srcset", "wide.jpg"), ("media", "(min-width: 1100px)")],
+        );
+        let img = t.el("img", &[]);
+        t.add(Some(picture), &[s, img]);
+        t.add(None, &[picture]);
+        assert_eq!(t.fetched(), Vec::<String>::new());
+        assert_eq!(t.doc.current_image_src(img), None);
+        t.resize(1200);
+        assert_eq!(t.fetched(), ["wide.jpg"]);
         // A source with sizes: its own, not the img's.
         let mut t = doc(1024, 1.0);
         let picture = t.el("picture", &[]);
