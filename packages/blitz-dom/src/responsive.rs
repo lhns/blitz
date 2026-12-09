@@ -527,6 +527,11 @@ impl BaseDocument {
             return Some(1.0);
         }
         let src = el.attr(local_name!("src"))?;
+        // An absolute `src` (a `data:` URL of a few hundred KB, say) is compared as it is:
+        // parsing it again costs more than the image's own delivery.
+        if src == url {
+            return Some(1.0);
+        }
         (self.resolve_url(src)?.as_str() == url).then_some(1.0)
     }
 
