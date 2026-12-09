@@ -790,6 +790,19 @@ mod doc_tests {
             self.doc.handle_messages();
         }
 
+        /// Fail the request for `url`.
+        fn fail(&mut self, url: &str) {
+            let full = format!("{BASE}{url}");
+            let handler = {
+                let mut all = self.net.0.lock().unwrap();
+                let i = all.iter().position(|(u, _)| *u == full).expect("requested");
+                all.remove(i).1
+            };
+            self.seen -= 1;
+            handler.error(full, "HTTP 503".into());
+            self.doc.handle_messages();
+        }
+
         /// The natural size of the image `node` shows.
         fn shown(&self, node: NodeId) -> Option<(u32, u32)> {
             match &self.doc.get_node(node)?.element_data()?.special_data {
@@ -1065,6 +1078,25 @@ mod doc_tests {
         assert_eq!(t.shown(img), Some((300, 150)), "w800 arrived too late");
         t.deliver("w1024.jpg", 1024, 512);
         assert_eq!(t.shown(img), Some((700, 350)));
+    }
+
+    #[test]
+    fn a_failed_image_is_fetched_again_when_chosen_again() {
+        let mut t = doc(1024, 1.0);
+        let img = t.el("img", &[("srcset", "a.png 1x, b.png 2x")]);
+        let plain = t.el("img", &[("src", "p.png")]);
+        t.add(None, &[img, plain]);
+        assert_eq!(t.fetched(), ["a.png", "p.png"]);
+        t.fail("a.png");
+        t.fail("p.png");
+        // The page sets the same srcset again (a retry) and a new src: both fetch.
+        t.doc
+            .mutate()
+            .set_attribute(img, attr("srcset"), "a.png 1x, b.png 2x");
+        t.doc.mutate().set_attribute(plain, attr("src"), "p.png");
+        assert_eq!(t.fetched(), ["a.png", "p.png"]);
+        t.deliver("a.png", 10, 10);
+        assert_eq!(t.shown(img), Some((10, 10)));
     }
 
     #[test]

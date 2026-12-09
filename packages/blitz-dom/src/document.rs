@@ -1646,6 +1646,14 @@ impl BaseDocument {
             Err(err) => {
                 if let Some(url) = res.resolved_url.as_ref() {
                     let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
+                    // Responsive images that chose it hold nothing now: choosing again fetches.
+                    for (node_id, _) in &waiting_nodes {
+                        if let Some(selected) = self.responsive_images.get_mut(node_id) {
+                            if selected.url == *url {
+                                selected.url.clear();
+                            }
+                        }
+                    }
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         url = url.as_str(),
