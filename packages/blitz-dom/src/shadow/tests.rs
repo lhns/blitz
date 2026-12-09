@@ -531,9 +531,7 @@ fn a_sheet_gives_its_rules_back_serialized() {
     assert_eq!(rules.len(), 3, "{rules:?}");
     assert_eq!(rules[0], "p { color: red; }");
     // Serialized text parses to the same rules.
-    doc.mutate()
-        .replace_sheet(sheet, &rules.join("\n"))
-        .unwrap();
+    doc.mutate().replace_sheet(sheet, &rules.join("\n")).unwrap();
     assert_eq!(doc.sheet_rule_texts(sheet).unwrap(), rules);
     doc.mutate().release_sheet(sheet);
     assert_eq!(doc.sheet_rule_texts(sheet), None);
