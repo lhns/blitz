@@ -190,8 +190,9 @@ pub use usvg::Budget as SvgBudget;
 ///
 /// With limits, an SVG also fails when it uses a `<pattern>` (anyrender_svg renders each
 /// tile at its size, whatever the budget) and leaves out a `data:` raster with more than
-/// `image_pixels` pixels; the pixels of the others are charged, as they are decoded at every
-/// paint. A failed SVG spends its budget, so [`SvgBudget::exceeded`] tells it apart.
+/// `image_pixels` pixels (usvg charges the pixels of the others, decoded at every paint), and
+/// fails when groups with layers nest deeper than [`MAX_LAYER_DEPTH`]. A failed SVG spends
+/// its budget, so [`SvgBudget::exceeded`] tells it apart.
 ///
 /// [`BaseDocument::set_svg_limits`]: crate::BaseDocument::set_svg_limits
 #[cfg(feature = "svg")]
@@ -277,6 +278,12 @@ pub(crate) fn parse_svg_within(
             }),
         },
         budget: limits.map(|l| Arc::clone(&l.budget)),
+        // usvg parses and converts recursively, a few KB of stack per level.
+        max_depth: if limits.is_some() {
+            MAX_DEPTH
+        } else {
+            usvg::DEFAULT_MAX_DEPTH
+        },
         ..Default::default()
     };
     // The XML tree is parsed first and held through the conversion: charged while it is.
@@ -299,9 +306,19 @@ pub(crate) fn parse_svg_within(
     let svg = crate::node::SvgImageData::from_data(source, &options);
     if let Some(limits) = limits {
         limits.budget.refund(xml);
+        // Deeper than `MAX_DEPTH`: refused as over the budget.
+        if let Err(usvg::Error::ParsingFailed(usvg::roxmltree::Error::NodesLimitReached)) = svg {
+            limits.budget.charge(0, u64::MAX);
+            return Err(usvg::Error::ElementsLimitReached);
+        }
     }
-    let svg = svg?;
+    let mut svg = svg?;
     if let Some(limits) = limits {
+        svg.cost = limits.budget.bytes();
+        if layer_depth(svg.tree.root()) > MAX_LAYER_DEPTH {
+            limits.budget.charge(0, u64::MAX);
+            return Err(usvg::Error::ElementsLimitReached);
+        }
         if !svg.tree.patterns().is_empty() {
             limits.budget.charge(0, u64::MAX);
             return Err(usvg::Error::ElementsLimitReached);
@@ -310,8 +327,50 @@ pub(crate) fn parse_svg_within(
     Ok(svg)
 }
 
-/// Whether an image inside an SVG is within `limits`: a raster's pixels are charged (decoded
-/// at every paint) and capped; an SVG must not use a pattern. Spends the budget if not.
+/// The most groups that paint into a layer of their own (opacity, clip, mask, filter, blend)
+/// may nest: each nested layer holds its own pixels while it paints (900 nested opacity
+/// groups painted 17-21 MB). Deeper SVGs fail.
+#[cfg(feature = "svg")]
+pub const MAX_LAYER_DEPTH: usize = 64;
+
+/// How deeply elements may nest in an SVG parsed with limits (usvg's default: 1024). usvg
+/// parses, converts and anyrender_svg paints recursively: 900 levels overflowed a 2 MB test
+/// thread's stack, 128 stay well within it.
+#[cfg(feature = "svg")]
+pub const MAX_DEPTH: u32 = 128;
+
+/// How deeply groups with layers nest in `root`, inside masks, clip paths and SVG images too.
+#[cfg(feature = "svg")]
+fn layer_depth(root: &usvg::Group) -> usize {
+    let mut max = 0;
+    let mut stack = vec![(root, 0usize)];
+    while let Some((g, depth)) = stack.pop() {
+        let depth = depth + usize::from(g.should_isolate());
+
+        max = max.max(depth);
+        if let Some(clip) = g.clip_path() {
+            stack.push((clip.root(), depth));
+        }
+        for mask in std::iter::successors(g.mask(), |m| m.mask()) {
+            stack.push((mask.root(), depth));
+        }
+        for child in g.children() {
+            match child {
+                usvg::Node::Group(c) => stack.push((c, depth)),
+                usvg::Node::Image(i) => {
+                    if let usvg::ImageKind::SVG(tree) = i.kind() {
+                        stack.push((tree.root(), depth));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    max
+}
+
+/// Whether an image inside an SVG is within `limits`: a raster within the pixel cap, an SVG
+/// without a pattern. Spends the budget if not.
 #[cfg(feature = "svg")]
 fn charge_image(kind: &usvg::ImageKind, limits: &SvgLimits) -> bool {
     let ok = match kind {
@@ -322,7 +381,7 @@ fn charge_image(kind: &usvg::ImageKind, limits: &SvgLimits) -> bool {
         | usvg::ImageKind::WEBP(data) => imagesize::blob_size(data)
             .ok()
             .map(|s| (s.width as u64).saturating_mul(s.height as u64))
-            .is_some_and(|px| px <= limits.image_pixels && limits.budget.charge(0, 8 * px)),
+            .is_some_and(|px| px <= limits.image_pixels),
     };
     if !ok {
         limits.budget.charge(0, u64::MAX);
@@ -425,6 +484,45 @@ mod svg_tests {
         let icon = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#;
         assert!(super::with_svg_limits(l.clone(), || parse_svg(icon, None)).is_ok());
         assert!(l.budget.bytes() < l.budget.peak());
+    }
+
+    #[test]
+    fn layers_nest_at_most_64_deep() {
+        // usvg recurses per level, with large frames in debug builds: on a thread with room
+        // for it, as the embedder runs usvg (not a default 2 MB one).
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(layers_nest_at_most_64_deep_on_a_large_stack)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn layers_nest_at_most_64_deep_on_a_large_stack() {
+        // Deeper than `MAX_DEPTH`: refused before usvg recurses that far.
+        let deep = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>{}{}</svg>",
+            "<g>".repeat(900),
+            "</g>".repeat(900)
+        );
+        let l = limits(16 << 20);
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(deep.as_bytes(), None)).is_err());
+        assert!(l.budget.exceeded());
+        let nest = |n: usize| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>{}<rect width='9' height='9'/>{}</svg>",
+                "<g opacity='0.99'>".repeat(n),
+                "</g>".repeat(n)
+            )
+        };
+        let l = limits(16 << 20);
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(nest(64).as_bytes(), None)).is_ok());
+        let l = limits(16 << 20);
+        assert!(
+            super::with_svg_limits(l.clone(), || parse_svg(nest(65).as_bytes(), None)).is_err()
+        );
+        assert!(l.budget.exceeded());
+        assert!(parse_svg(nest(65).as_bytes(), None).is_ok());
     }
 
     #[test]

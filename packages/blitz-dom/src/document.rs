@@ -277,6 +277,9 @@ pub struct BaseDocument {
     /// The limits of each inline `<svg>` (`set_svg_limits`).
     #[cfg(feature = "svg")]
     pub(crate) svg_limits: Option<crate::util::SvgLimitsFn>,
+    /// What SVG images may cost per paint call (`set_svg_paint_allowance`).
+    #[cfg(feature = "svg")]
+    pub(crate) svg_paint_allowance: Option<u64>,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -552,6 +555,8 @@ impl BaseDocument {
             incremental_layout: config.incremental.unwrap_or(true),
             #[cfg(feature = "svg")]
             svg_limits: None,
+            #[cfg(feature = "svg")]
+            svg_paint_allowance: None,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
@@ -2568,6 +2573,20 @@ impl BaseDocument {
     #[cfg(feature = "svg")]
     pub fn set_svg_limits(&mut self, limits: Option<crate::util::SvgLimitsFn>) {
         self.svg_limits = limits;
+    }
+
+    /// The most the SVG images drawn in one paint call may cost together, each placement at
+    /// its `SvgImageData::cost` (embedded-browser patch): every placement records its whole
+    /// tree in the scene, so a frame (or band) of many placements holds many trees. Past it,
+    /// a placement is a grey rectangle. `None`: no limit.
+    #[cfg(feature = "svg")]
+    pub fn set_svg_paint_allowance(&mut self, allowance: Option<u64>) {
+        self.svg_paint_allowance = allowance;
+    }
+
+    #[cfg(feature = "svg")]
+    pub fn svg_paint_allowance(&self) -> Option<u64> {
+        self.svg_paint_allowance
     }
 
     pub fn devtools(&self) -> &DevtoolSettings {

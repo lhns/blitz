@@ -310,8 +310,8 @@ fontique = { git = "https://github.com/lhns/parley", rev = "d65fb091e4dd0617bb83
 parley_data = { git = "https://github.com/lhns/parley", rev = "d65fb091e4dd0617bb83b49eea371a6b3547fe83" }
 # Our usvg fork (embedded-browser ADR 0009): `Options::budget`. svgtypes comes from the same
 # repository, so it is patched too, to keep one copy.
-usvg = { git = "https://github.com/lhns/resvg", rev = "28910039bccee97719a8dce685fd2545a4616870" }
-svgtypes = { git = "https://github.com/lhns/resvg", rev = "28910039bccee97719a8dce685fd2545a4616870" }
+usvg = { git = "https://github.com/lhns/resvg", rev = "3a0c277c7480c5a56c0b35b9ffbd201b13b47ac9" }
+svgtypes = { git = "https://github.com/lhns/resvg", rev = "3a0c277c7480c5a56c0b35b9ffbd201b13b47ac9" }
 
 
 # [patch.crates-io]

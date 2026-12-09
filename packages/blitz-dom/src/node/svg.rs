@@ -80,6 +80,9 @@ pub struct SvgImageData {
     pub tree: Arc<usvg::Tree>,
     /// The dimensions declared on the root `<svg>` element.
     pub intrinsic_dimensions: SvgIntrinsicDimensions,
+    /// What usvg's budget charged for the tree (embedded-browser patch), 0 when parsed
+    /// without limits: the paint allowance charges it for each placement.
+    pub cost: u64,
 }
 
 impl SvgImageData {
@@ -110,6 +113,7 @@ impl SvgImageData {
         Ok(Self {
             tree: Arc::new(tree),
             intrinsic_dimensions: SvgIntrinsicDimensions::from_xmltree(&doc),
+            cost: 0,
         })
     }
 

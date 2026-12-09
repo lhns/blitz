@@ -512,7 +512,7 @@ impl ElementCx<'_, '_> {
             ))
             * viewport;
 
-        self.context.draw_svg_image(scene, &svg.tree, transform);
+        self.context.draw_svg_image(scene, svg, transform);
     }
 
     fn draw_raster_image_layer(&self, scene: &mut impl PaintScene, layer: &ImageLayerStyles) {

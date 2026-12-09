@@ -133,6 +133,9 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) layer_manager: LayerManager,
     /// Reusable scratch allocations shared by all text layouts painted for this document.
     pub(crate) draw_text_context: RefCell<DrawTextContext>,
+    /// What the SVG images drawn so far in this paint call cost (`svg_paint_allowance`).
+    #[cfg(feature = "svg")]
+    pub(crate) svg_painted: std::cell::Cell<u64>,
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
     pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
 
@@ -192,6 +195,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scrollbar_drag_target: dom.scrollbar_drag_target(),
             layer_manager,
             draw_text_context: RefCell::new(DrawTextContext::default()),
+            #[cfg(feature = "svg")]
+            svg_painted: std::cell::Cell::new(0),
             selection_ranges,
             custom_widget_scenes,
         }
@@ -327,9 +332,27 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     pub(crate) fn draw_svg_image(
         &self,
         scene: &mut impl PaintScene,
-        tree: &anyrender_svg::usvg::Tree,
+        svg: &blitz_dom::node::SvgImageData,
         transform: Affine,
     ) {
+        let tree = &*svg.tree;
+        // Past the paint call's allowance: the grey placeholder over the image's box.
+        if let Some(allowance) = self.dom.svg_paint_allowance() {
+            let spent = self.svg_painted.get().saturating_add(svg.cost);
+            if spent > allowance {
+                let size = tree.size();
+                scene.fill(
+                    Fill::NonZero,
+                    transform,
+                    Color::from_rgb8(0xd0, 0xd0, 0xd0),
+                    None,
+                    &Rect::new(0.0, 0.0, size.width().into(), size.height().into()),
+                    AntiAliasing::Enabled,
+                );
+                return;
+            }
+            self.svg_painted.set(spent);
+        }
         // `1.0 - EPSILON` stops the layer from being demoted to a non-isolating clip layer.
         self.layer_manager.maybe_with_layer(
             scene,
@@ -1414,7 +1437,7 @@ impl ElementCx<'_, '_> {
                 x_offset.px(),
                 y_offset.px(),
                 |scene| {
-                    self.draw_svg_image(scene, &svg.tree, transform);
+                    self.draw_svg_image(scene, svg, transform);
                 },
             );
             return;
@@ -1440,7 +1463,7 @@ impl ElementCx<'_, '_> {
             None,
             None,
             |scene| {
-                self.draw_svg_image(scene, &svg.tree, transform);
+                self.draw_svg_image(scene, svg, transform);
             },
         );
     }
