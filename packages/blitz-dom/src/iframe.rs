@@ -115,7 +115,7 @@ impl BaseDocument {
         // Its inline `<svg>` within the same limits as the parent's.
         #[cfg(feature = "svg")]
         {
-            sub_doc.inner_mut().svg_limits = self.svg_limits;
+            sub_doc.inner_mut().svg_limits = self.svg_limits.clone();
         }
         self.set_sub_document(node_id, sub_doc);
 

@@ -474,7 +474,8 @@ fn collect_layout_children_with_wrap(
                 doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
             });
 
-            let limits = doc.svg_limits.map(|f| f(doc, container_node_id));
+            let limits = doc.svg_limits.as_ref().map(|f| f(doc, container_node_id));
+
             match crate::util::parse_svg_within(
                 outer_html.as_bytes(),
                 Some((&doc.url, &doc.image_cache)),

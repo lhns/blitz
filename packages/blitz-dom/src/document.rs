@@ -276,7 +276,7 @@ pub struct BaseDocument {
     pub(crate) incremental_layout: bool,
     /// The limits of each inline `<svg>` (`set_svg_limits`).
     #[cfg(feature = "svg")]
-    pub(crate) svg_limits: Option<fn(&BaseDocument, NodeId) -> crate::util::SvgLimits>,
+    pub(crate) svg_limits: Option<crate::util::SvgLimitsFn>,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -2566,10 +2566,7 @@ impl BaseDocument {
     /// Parse each inline `<svg>` (outermost) within the limits `limits` gives for it, a new
     /// budget each time it is parsed (embedded-browser patch; `util::SvgLimits`).
     #[cfg(feature = "svg")]
-    pub fn set_svg_limits(
-        &mut self,
-        limits: Option<fn(&BaseDocument, NodeId) -> crate::util::SvgLimits>,
-    ) {
+    pub fn set_svg_limits(&mut self, limits: Option<crate::util::SvgLimitsFn>) {
         self.svg_limits = limits;
     }
 

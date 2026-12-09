@@ -199,7 +199,27 @@ pub use usvg::Budget as SvgBudget;
 pub struct SvgLimits {
     pub budget: Arc<SvgBudget>,
     pub image_pixels: u64,
+    /// For an SVG image: what the image handler decodes instead when the SVG is over its
+    /// budget (a placeholder, as for other refused images). Unused for inline `<svg>`.
+    pub placeholder: Option<blitz_traits::net::Bytes>,
 }
+
+/// The placeholder of the limits set on this thread, if the SVG parsed in them went over its
+/// budget; taken, so it is decoded once.
+#[cfg(feature = "svg")]
+pub(crate) fn take_svg_placeholder() -> Option<blitz_traits::net::Bytes> {
+    SVG_LIMITS.with_borrow_mut(|l| {
+        let l = l.as_mut()?;
+        if !l.budget.exceeded() {
+            return None;
+        }
+        l.placeholder.take()
+    })
+}
+
+/// How an embedder gives each inline `<svg>` its limits (`BaseDocument::set_svg_limits`).
+#[cfg(feature = "svg")]
+pub type SvgLimitsFn = Arc<dyn Fn(&crate::BaseDocument, crate::NodeId) -> SvgLimits + Send + Sync>;
 
 #[cfg(feature = "svg")]
 thread_local! {
@@ -360,6 +380,7 @@ mod svg_tests {
         super::SvgLimits {
             budget: std::sync::Arc::new(super::SvgBudget::new(50_000, max_bytes)),
             image_pixels: 64,
+            placeholder: None,
         }
     }
 

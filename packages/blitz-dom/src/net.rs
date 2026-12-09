@@ -701,7 +701,11 @@ impl ImageHandler {
             use crate::util::parse_svg;
             match parse_svg(&bytes, None) {
                 Ok(svg) => return Ok(Resource::Svg(self.kind, svg)),
-                Err(e) => e.to_string(),
+                // Over its budget: the image the limits give for that, once.
+                Err(e) => match crate::util::take_svg_placeholder() {
+                    Some(placeholder) => return self.parse(placeholder),
+                    None => e.to_string(),
+                },
             }
         };
         #[cfg(not(feature = "svg"))]
