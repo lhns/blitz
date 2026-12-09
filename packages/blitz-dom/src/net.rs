@@ -642,28 +642,33 @@ impl NetHandler for ResourceHandler<DocumentSrcHandler> {
 
 pub struct ImageHandler {
     kind: ImageType,
+    /// The URL asked for: the document files a result under it (`pending_images`), whatever
+    /// URL the provider answers with (the final URL of a redirect).
+    requested: String,
 }
 impl ImageHandler {
-    pub fn new(kind: ImageType) -> Self {
-        Self { kind }
+    pub fn new(kind: ImageType, requested: String) -> Self {
+        Self { kind, requested }
     }
 }
 
 impl NetHandler for ResourceHandler<ImageHandler> {
     /// A failed image clears its pending entry, so the next request for it fetches again
     /// (before, the entry stayed and every later request waited on it forever).
-    fn error(self: Box<Self>, url: String, error: String) {
+    fn error(self: Box<Self>, _url: String, error: String) {
+        let url = self.data.requested.clone();
         self.respond(url, Err(error));
     }
 
-    fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
+    fn bytes(self: Box<Self>, _resolved_url: String, bytes: Bytes) {
         let result = self.data.parse(bytes);
-        self.respond(resolved_url, result)
+        let url = self.data.requested.clone();
+        self.respond(url, result)
     }
 
     fn pixels(
         self: Box<Self>,
-        resolved_url: String,
+        _resolved_url: String,
         natural: (u32, u32),
         size: (u32, u32),
         rgba: Arc<Vec<u8>>,
@@ -679,7 +684,8 @@ impl NetHandler for ResourceHandler<ImageHandler> {
                 size.1
             ))
         };
-        self.respond(resolved_url, result)
+        let url = self.data.requested.clone();
+        self.respond(url, result)
     }
 }
 

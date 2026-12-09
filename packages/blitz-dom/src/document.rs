@@ -761,8 +761,8 @@ impl BaseDocument {
 
         #[cfg(feature = "tracing")]
         tracing::info!("Fetching image {url}");
-        self.pending_images
-            .insert(url.as_str().to_string(), vec![waiting]);
+        let key = url.as_str().to_string();
+        self.pending_images.insert(key.clone(), vec![waiting]);
         self.net_provider.fetch(
             self.id(),
             self.build_request(url),
@@ -771,7 +771,7 @@ impl BaseDocument {
                 self.id(),
                 None, // Don't pass node_id, we'll handle it via pending_images
                 self.shell_provider.clone(),
-                ImageHandler::new(image_type),
+                ImageHandler::new(image_type, key),
             ),
         );
     }
@@ -1646,11 +1646,12 @@ impl BaseDocument {
             Err(err) => {
                 if let Some(url) = res.resolved_url.as_ref() {
                     let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
-                    // Responsive images that chose it hold nothing now: choosing again fetches.
+                    // Responsive images that chose it remember the failure: a page change that
+                    // chooses it again fetches it again, a resize does not.
                     for (node_id, _) in &waiting_nodes {
                         if let Some(selected) = self.responsive_images.get_mut(node_id) {
                             if selected.url == *url {
-                                selected.url.clear();
+                                selected.failed = true;
                             }
                         }
                     }

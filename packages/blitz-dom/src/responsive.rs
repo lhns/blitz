@@ -45,6 +45,9 @@ pub(crate) struct Selected {
     pub density: f64,
     /// The element whose `srcset` it came from: a `<source>` or the `<img>` itself.
     pub set: NodeId,
+    /// Its fetch failed. A page change that chooses it again fetches it again; a viewport
+    /// change does not (it would refetch a broken URL at every step of a window drag).
+    pub failed: bool,
 }
 
 /// A descriptor of one `srcset` candidate.
@@ -467,6 +470,7 @@ impl BaseDocument {
                 url: url.to_string(),
                 density: list[i].1,
                 set: set.set,
+                failed: false,
             })
         });
         let Some(mut next) = chosen else {
@@ -478,16 +482,18 @@ impl BaseDocument {
                     url: String::new(),
                     density: 1.0,
                     set: img_id,
+                    failed: false,
                 },
             );
             return true;
         };
         if let Some(current) = self.responsive_images.get(&img_id) {
-            if *current == next {
+            if *current == next || (environment && current.failed && current.url == next.url) {
                 return true;
             }
             // Keep a larger image already chosen from the same set while it still covers.
-            if environment && current.set == next.set && current.url != next.url {
+            if environment && !current.failed && current.set == next.set && current.url != next.url
+            {
                 let kept = set.as_ref().and_then(|set| {
                     set.candidates.iter().find_map(|(u, d)| {
                         let url = self.resolve_url(u)?;
@@ -499,6 +505,7 @@ impl BaseDocument {
                         url: current.url.clone(),
                         density,
                         set: current.set,
+                        failed: false,
                     };
                 }
             }
@@ -787,6 +794,27 @@ mod doc_tests {
             self.seen -= 1;
             let rgba = Arc::new(vec![0u8; (w * h * 4) as usize]);
             handler.pixels(full, (w, h), (w, h), rgba);
+            self.doc.handle_messages();
+        }
+
+        /// Answer the request for `url` as from `final_url`: a `w` x `h` image, or bytes that
+        /// are no image.
+        fn answer_as(&mut self, url: &str, final_url: &str, size: Option<(u32, u32)>) {
+            let full = format!("{BASE}{url}");
+            let handler = {
+                let mut all = self.net.0.lock().unwrap();
+                let i = all.iter().position(|(u, _)| *u == full).expect("requested");
+                all.remove(i).1
+            };
+            self.seen -= 1;
+            let final_url = format!("{BASE}{final_url}");
+            match size {
+                Some((w, h)) => {
+                    let rgba = Arc::new(vec![0u8; (w * h * 4) as usize]);
+                    handler.pixels(final_url, (w, h), (w, h), rgba);
+                }
+                None => handler.bytes(final_url, blitz_traits::net::Bytes::from_static(b"<html>")),
+            }
             self.doc.handle_messages();
         }
 
@@ -1095,8 +1123,34 @@ mod doc_tests {
             .set_attribute(img, attr("srcset"), "a.png 1x, b.png 2x");
         t.doc.mutate().set_attribute(plain, attr("src"), "p.png");
         assert_eq!(t.fetched(), ["a.png", "p.png"]);
+        // A resize that chooses the same failed candidate does not fetch it again.
+        t.fail("a.png");
+        t.resize(900);
+        assert_eq!(t.fetched(), Vec::<String>::new());
+        t.doc
+            .mutate()
+            .set_attribute(img, attr("srcset"), "a.png 1x, b.png 2x");
+        assert_eq!(t.fetched(), ["a.png"]);
         t.deliver("a.png", 10, 10);
         assert_eq!(t.shown(img), Some((10, 10)));
+    }
+
+    #[test]
+    fn an_image_answered_from_another_url_is_filed_under_the_one_asked_for() {
+        // A provider that followed a redirect answers with the final URL.
+        let mut t = doc(1024, 1.0);
+        let img = t.el("img", &[("srcset", "old.png 1x")]);
+        let plain = t.el("img", &[("src", "plain.png")]);
+        t.add(None, &[img, plain]);
+        assert_eq!(t.fetched(), ["old.png", "plain.png"]);
+        t.answer_as("old.png", "new.png", Some((8, 4)));
+        assert_eq!(t.shown(img), Some((8, 4)));
+        // An undecodable body behind a redirect fails the URL asked for, so it can be retried.
+        t.answer_as("plain.png", "elsewhere.html", None);
+        t.doc
+            .mutate()
+            .set_attribute(plain, attr("src"), "plain.png");
+        assert_eq!(t.fetched(), ["plain.png"]);
     }
 
     #[test]
