@@ -8292,7 +8292,7 @@ checksum = "0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb"
 [[package]]
 name = "svgtypes"
 version = "0.16.2"
-source = "git+https://github.com/lhns/resvg?rev=3a0c277c7480c5a56c0b35b9ffbd201b13b47ac9#3a0c277c7480c5a56c0b35b9ffbd201b13b47ac9"
+source = "git+https://github.com/lhns/resvg?rev=d1d857d419d7efad455d72be644be42ac6f84bd7#d1d857d419d7efad455d72be644be42ac6f84bd7"
 dependencies = [
  "kurbo",
  "siphasher",
@@ -9156,7 +9156,7 @@ dependencies = [
 [[package]]
 name = "usvg"
 version = "0.50.0"
-source = "git+https://github.com/lhns/resvg?rev=3a0c277c7480c5a56c0b35b9ffbd201b13b47ac9#3a0c277c7480c5a56c0b35b9ffbd201b13b47ac9"
+source = "git+https://github.com/lhns/resvg?rev=d1d857d419d7efad455d72be644be42ac6f84bd7#d1d857d419d7efad455d72be644be42ac6f84bd7"
 dependencies = [
  "base64 0.23.1",
  "data-url",

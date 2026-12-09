@@ -136,6 +136,9 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// What the SVG images drawn so far in this paint call cost (`svg_paint_allowance`).
     #[cfg(feature = "svg")]
     pub(crate) svg_painted: std::cell::Cell<u64>,
+    /// The paint work they emitted (`svg_work`).
+    #[cfg(feature = "svg")]
+    pub(crate) svg_work: std::cell::Cell<u64>,
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
     pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
 
@@ -197,6 +200,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             draw_text_context: RefCell::new(DrawTextContext::default()),
             #[cfg(feature = "svg")]
             svg_painted: std::cell::Cell::new(0),
+            #[cfg(feature = "svg")]
+            svg_work: std::cell::Cell::new(0),
             selection_ranges,
             custom_widget_scenes,
         }
@@ -336,23 +341,21 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         transform: Affine,
     ) {
         let tree = &*svg.tree;
-        // Past the paint call's allowance: the grey placeholder over the image's box.
+        // With an allowance (the embedder bounds SVG paint), past the paint call's allowance
+        // the grey placeholder stands for the image; within it, the draw's work is bounded
+        // too (`svg_work`).
+        let mut limit = None;
         if let Some(allowance) = self.dom.svg_paint_allowance() {
             let spent = self.svg_painted.get().saturating_add(svg.cost);
             if spent > allowance {
-                let size = tree.size();
-                scene.fill(
-                    Fill::NonZero,
-                    transform,
-                    Color::from_rgb8(0xd0, 0xd0, 0xd0),
-                    None,
-                    &Rect::new(0.0, 0.0, size.width().into(), size.height().into()),
-                    AntiAliasing::Enabled,
-                );
+                draw_svg_placeholder(scene, tree, transform);
                 return;
             }
             self.svg_painted.set(spent);
+            let left = crate::svg_work::BAND_WORK.saturating_sub(self.svg_work.get());
+            limit = Some(crate::svg_work::DRAW_WORK.min(left));
         }
+        let mut exceeded = false;
         // `1.0 - EPSILON` stops the layer from being demoted to a non-isolating clip layer.
         self.layer_manager.maybe_with_layer(
             scene,
@@ -368,8 +371,21 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             ),
             None,
             None,
-            |scene| anyrender_svg::render_svg_tree(scene, tree, transform),
+            |scene| match limit {
+                Some(limit) => {
+                    let mut bounded = crate::svg_work::Bounded::new(scene, limit);
+                    anyrender_svg::render_svg_tree(&mut bounded, tree, transform);
+                    exceeded = bounded.exceeded();
+                    self.svg_work
+                        .set(self.svg_work.get().saturating_add(bounded.work.min(limit)));
+                }
+                None => anyrender_svg::render_svg_tree(scene, tree, transform),
+            },
         );
+        // Past its work limit the draw stopped: the placeholder covers what it drew.
+        if exceeded {
+            draw_svg_placeholder(scene, tree, transform);
+        }
     }
 
     /// The axes in which a node clips its overflow.
@@ -1693,4 +1709,22 @@ fn overflow_clip_shape(
         }
         _ => frame.padding_box_shape(),
     }
+}
+
+/// The grey placeholder over an SVG image's box, as for other refused images.
+#[cfg(feature = "svg")]
+fn draw_svg_placeholder(
+    scene: &mut impl PaintScene,
+    tree: &anyrender_svg::usvg::Tree,
+    transform: Affine,
+) {
+    let size = tree.size();
+    scene.fill(
+        Fill::NonZero,
+        transform,
+        Color::from_rgb8(0xd0, 0xd0, 0xd0),
+        None,
+        &Rect::new(0.0, 0.0, size.width().into(), size.height().into()),
+        AntiAliasing::Enabled,
+    );
 }
