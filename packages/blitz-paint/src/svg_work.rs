@@ -12,6 +12,7 @@ use anyrender::{
     AntiAliasing, BoxShadowKind, Filter, Glyph, MaskMode, NonUniformRoundedRect, NormalizedCoord,
     PaintRef, PaintScene, RenderContext,
 };
+use anyrender_svg::usvg;
 use kurbo::{Affine, PathEl, Shape, Stroke, Vec2};
 use peniko::{BlendMode, Color, Fill, FontData, StyleRef};
 use std::sync::Arc;
@@ -32,6 +33,42 @@ const MIN_DASH_PERIOD: f64 = 1.0;
 pub(crate) const DRAW_WORK: Work = 200_000;
 /// The most work the SVG draws of one paint call (a band) may emit together.
 pub(crate) const BAND_WORK: Work = 400_000;
+
+/// What a tree's draw emitted at a scale: its work, or `None` past `DRAW_WORK`.
+type Known = Option<Work>;
+
+thread_local! {
+    /// Recent draws, so a tree over its limit is not traversed again in every band (and one
+    /// within it is placed against the band's work before it is drawn).
+    static DRAWS: std::cell::RefCell<Vec<(std::sync::Weak<usvg::Tree>, u64, Known)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What drawing `tree` at `scale` emitted before, if it was drawn.
+pub(crate) fn known(tree: &Arc<usvg::Tree>, scale: f64) -> Option<Known> {
+    DRAWS.with_borrow(|draws| {
+        draws
+            .iter()
+            .find(|(t, s, _)| *s == scale.to_bits() && std::ptr::eq(t.as_ptr(), Arc::as_ptr(tree)))
+            .map(|&(_, _, k)| k)
+    })
+}
+
+/// Remembers what drawing `tree` at `scale` emitted.
+pub(crate) fn remember(tree: &Arc<usvg::Tree>, scale: f64, known: Known) {
+    DRAWS.with_borrow_mut(|draws| {
+        draws.retain(|(t, _, _)| t.strong_count() > 0);
+        if draws.len() >= 256 {
+            draws.remove(0);
+        }
+        draws.push((Arc::downgrade(tree), scale.to_bits(), known));
+    })
+}
+
+/// How much a transform scales lengths (the geometric mean of its axes).
+pub(crate) fn transform_scale(transform: Affine) -> f64 {
+    scale(transform)
+}
 
 /// A scene that counts what is emitted into it and drops everything past `limit`.
 pub(crate) struct Bounded<'s, S: PaintScene> {
@@ -166,7 +203,7 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
         } else {
             LAYER
         };
-        if self.dropped_layers > 0 || !self.charge(work + segments(clip)) {
+        if self.dropped_layers > 0 || self.exceeded() || !self.charge(work + segments(clip)) {
             self.dropped_layers += 1;
             return;
         }
@@ -175,7 +212,7 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
     }
 
     fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
-        if self.dropped_layers > 0 || !self.charge(LAYER + segments(clip)) {
+        if self.dropped_layers > 0 || self.exceeded() || !self.charge(LAYER + segments(clip)) {
             self.dropped_layers += 1;
             return;
         }
@@ -189,7 +226,7 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
         transform: Affine,
         clip: &impl Shape,
     ) {
-        if self.dropped_layers > 0 || !self.charge(LAYER + segments(clip)) {
+        if self.dropped_layers > 0 || self.exceeded() || !self.charge(LAYER + segments(clip)) {
             self.dropped_layers += 1;
             return;
         }

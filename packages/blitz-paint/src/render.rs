@@ -345,14 +345,22 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // the grey placeholder stands for the image; within it, the draw's work is bounded
         // too (`svg_work`).
         let mut limit = None;
+        let scale = crate::svg_work::transform_scale(transform);
         if let Some(allowance) = self.dom.svg_paint_allowance() {
             let spent = self.svg_painted.get().saturating_add(svg.cost);
-            if spent > allowance {
+            let left = crate::svg_work::BAND_WORK.saturating_sub(self.svg_work.get());
+            // Known from an earlier draw at this scale: over its limit, or over what the
+            // band has left, without traversing it again.
+            let fits = match crate::svg_work::known(&svg.tree, scale) {
+                Some(None) => false,
+                Some(Some(work)) => work <= left,
+                None => true,
+            };
+            if spent > allowance || !fits {
                 draw_svg_placeholder(scene, tree, transform);
                 return;
             }
             self.svg_painted.set(spent);
-            let left = crate::svg_work::BAND_WORK.saturating_sub(self.svg_work.get());
             limit = Some(crate::svg_work::DRAW_WORK.min(left));
         }
         let mut exceeded = false;
@@ -378,6 +386,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     exceeded = bounded.exceeded();
                     self.svg_work
                         .set(self.svg_work.get().saturating_add(bounded.work.min(limit)));
+                    // Past the draw's own limit it always will be at this scale; past what
+                    // the band had left it may fit another band.
+                    if !exceeded {
+                        crate::svg_work::remember(&svg.tree, scale, Some(bounded.work));
+                    } else if limit == crate::svg_work::DRAW_WORK {
+                        crate::svg_work::remember(&svg.tree, scale, None);
+                    }
                 }
                 None => anyrender_svg::render_svg_tree(scene, tree, transform),
             },
