@@ -189,7 +189,7 @@ pub use usvg::Budget as SvgBudget;
 /// [`with_svg_limits`], for inline `<svg>` with [`BaseDocument::set_svg_limits`].
 ///
 /// With limits, an SVG also fails when it uses a `<pattern>` (anyrender_svg renders each
-/// tile at its size, whatever the budget) and leaves out a `data:` raster with more than
+/// tile at its size, whatever the budget) or `<feImage>` (rendered outside the paint bound) and leaves out a `data:` raster with more than
 /// `image_pixels` pixels (usvg charges the pixels of the others, decoded at every paint), and
 /// fails when groups with layers nest deeper than [`MAX_LAYER_DEPTH`]. A failed SVG spends
 /// its budget, so [`SvgBudget::exceeded`] tells it apart.
@@ -319,7 +319,7 @@ pub(crate) fn parse_svg_within(
             limits.budget.charge(0, u64::MAX);
             return Err(usvg::Error::ElementsLimitReached);
         }
-        if !svg.tree.patterns().is_empty() {
+        if !paintable(&svg.tree) {
             limits.budget.charge(0, u64::MAX);
             return Err(usvg::Error::ElementsLimitReached);
         }
@@ -369,12 +369,23 @@ fn layer_depth(root: &usvg::Group) -> usize {
     max
 }
 
+/// Whether `tree` uses nothing the paint bound cannot see: no `<pattern>` (anyrender_svg
+/// renders each tile at its size) and no `<feImage>` (rendered into a scene of its own,
+/// outside the paint counter).
+#[cfg(feature = "svg")]
+fn paintable(tree: &usvg::Tree) -> bool {
+    tree.patterns().is_empty()
+        && !tree.filters().iter().any(|f| {
+            (f.primitives().iter()).any(|p| matches!(p.kind(), usvg::filter::Kind::Image(_)))
+        })
+}
+
 /// Whether an image inside an SVG is within `limits`: a raster within the pixel cap, an SVG
 /// without a pattern. Spends the budget if not.
 #[cfg(feature = "svg")]
 fn charge_image(kind: &usvg::ImageKind, limits: &SvgLimits) -> bool {
     let ok = match kind {
-        usvg::ImageKind::SVG(tree) => tree.patterns().is_empty(),
+        usvg::ImageKind::SVG(tree) => paintable(tree),
         usvg::ImageKind::JPEG(data)
         | usvg::ImageKind::PNG(data)
         | usvg::ImageKind::GIF(data)
@@ -484,6 +495,27 @@ mod svg_tests {
         let icon = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#;
         assert!(super::with_svg_limits(l.clone(), || parse_svg(icon, None)).is_ok());
         assert!(l.budget.bytes() < l.budget.peak());
+    }
+
+    #[test]
+    fn fe_image_spends_the_limits() {
+        let fe = |inner: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><filter id='f'><feImage href='#r'/></filter><rect id='r' width='9' height='9'/>{inner}</svg>"
+            )
+        };
+        let src = fe("<rect width='9' height='9' filter='url(#f)'/>");
+        let l = limits(1 << 20);
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(src.as_bytes(), None)).is_err());
+        assert!(l.budget.exceeded());
+        assert!(parse_svg(src.as_bytes(), None).is_ok());
+        // Inside SVG data in an `<image>`, too.
+        let nested = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><image width='9' height='9' href='data:image/svg+xml;base64,{}'/></svg>",
+            base64(src.as_bytes())
+        );
+        let l = limits(1 << 20);
+        assert!(super::with_svg_limits(l.clone(), || parse_svg(nested.as_bytes(), None)).is_err());
     }
 
     #[test]
