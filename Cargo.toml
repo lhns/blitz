@@ -313,9 +313,10 @@ parley_data = { git = "https://github.com/lhns/parley", rev = "d65fb091e4dd0617b
 usvg = { git = "https://github.com/lhns/resvg", rev = "78e8bd83888ff9e3504c56fa957548d3a63bd528" }
 svgtypes = { git = "https://github.com/lhns/resvg", rev = "78e8bd83888ff9e3504c56fa957548d3a63bd528" }
 # Our anyrender fork (embedded-browser ADR 0009): `render_svg_tree_until`. anyrender comes from the
-# same commit (the published 0.15.1), so there is one copy.
+# same commit (the published 0.15.1, and image_filters_types 0.1.0), so there is one copy of each.
 anyrender = { git = "https://github.com/lhns/anyrender", rev = "3a880815403ce60bb39675431ccd69a106f306bd" }
 anyrender_svg = { git = "https://github.com/lhns/anyrender", rev = "3a880815403ce60bb39675431ccd69a106f306bd" }
+image_filters_types = { git = "https://github.com/lhns/anyrender", rev = "3a880815403ce60bb39675431ccd69a106f306bd" }
 
 
 # [patch.crates-io]

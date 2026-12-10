@@ -312,7 +312,7 @@ name = "anyrender"
 version = "0.15.1"
 source = "git+https://github.com/lhns/anyrender?rev=3a880815403ce60bb39675431ccd69a106f306bd#3a880815403ce60bb39675431ccd69a106f306bd"
 dependencies = [
- "image_filters_types 0.1.0 (git+https://github.com/lhns/anyrender?rev=3a880815403ce60bb39675431ccd69a106f306bd)",
+ "image_filters_types",
  "kurbo",
  "peniko",
  "raw-window-handle",
@@ -393,7 +393,7 @@ dependencies = [
  "anyrender",
  "bytemuck",
  "debug_timer 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "image_filters_types 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "image_filters_types",
  "kurbo",
  "peniko",
  "rgb",
@@ -4395,17 +4395,6 @@ checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
 dependencies = [
  "byteorder-lite",
  "quick-error",
-]
-
-[[package]]
-name = "image_filters_types"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9184827780888f6c0f664837d309ac0d2f0adb05f313ab9fed8a00c0bb042f21"
-dependencies = [
- "kurbo",
- "peniko",
- "smallvec",
 ]
 
 [[package]]

@@ -25,12 +25,13 @@ pub(crate) type Work = u64;
 const LAYER: Work = 2048;
 /// A layer with a filter, besides its area.
 const FILTER_LAYER: Work = 16 * 1024;
-/// Device pixels a fill or stroke covers in the band, per unit of work.
-const FILL_PX: f64 = 128.0;
+/// Device pixels a fill or stroke covers in the band, per unit of work (a band of 400,000
+/// units is then about 13 M pixels of coverage, some milliseconds of rasterizing).
+const FILL_PX: f64 = 32.0;
 /// Device pixels a layer covers in the band, per unit: composited when it closes.
-const LAYER_PX: f64 = 64.0;
+const LAYER_PX: f64 = 16.0;
 /// Device pixels a filtered layer covers in the band, per unit: each filter pass reads it.
-const FILTER_PX: f64 = 8.0;
+const FILTER_PX: f64 = 2.0;
 /// A glyph: its outline's segments.
 const GLYPH: Work = 64;
 /// The shortest dash period drawn, in device pixels: a shorter one is lengthened to it
@@ -155,6 +156,34 @@ impl<'s, S: PaintScene> Bounded<'s, S> {
         }
         self.work = self.work.saturating_add(work);
         !self.exceeded()
+    }
+
+    /// Work for the pixels a stroke covers in the band: its length times its width (each
+    /// segment is rasterized, overlapping or not), in the share of its bounds in the band.
+    fn stroke_area(&self, style: &Stroke, shape: &impl Shape, transform: Affine) -> Work {
+        let grow = style.width / 2.0 + 1.0;
+        let bounds = transform.transform_rect_bbox(shape.bounding_box().inflate(grow, grow));
+        let inside = bounds.intersect(self.band);
+        let share = if bounds.area() > 0.0 {
+            (inside.width().max(0.0) * inside.height().max(0.0) / bounds.area()).min(1.0)
+        } else {
+            0.0
+        };
+        if share == 0.0 {
+            return 0;
+        }
+        let length: f64 = shape
+            .path_segments(0.1)
+            .map(|s| kurbo::ParamCurveArclen::arclen(&s, 0.5))
+            .sum();
+        let s = scale(transform);
+        let px = length * s * (style.width * s + 2.0) * share;
+        let units = (px / FILL_PX).ceil();
+        if units.is_finite() {
+            units as Work
+        } else {
+            Work::MAX
+        }
     }
 
     /// Work for `px_per_unit` pixels of `shape`'s device bounds (grown by `grow`) in the band.
@@ -328,7 +357,7 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
             return;
         }
         let (adjusted, work) = dashed(style, transform, shape);
-        let area = self.area(shape, transform, style.width / 2.0 + 1.0, FILL_PX);
+        let area = self.stroke_area(style, shape, transform);
         if !self.charge(work.saturating_add(area)) {
             return;
         }
@@ -487,7 +516,7 @@ mod tests {
         );
         // Only the band's 1024 x 32 pixels count.
         let fill = bounded.work;
-        assert!((256..300).contains(&fill), "{fill}");
+        assert!((1024..1100).contains(&fill), "{fill}");
         bounded.push_layer(
             Fill::NonZero,
             BlendMode::default(),
@@ -498,7 +527,7 @@ mod tests {
             None,
         );
         bounded.pop_layer();
-        assert!(bounded.work - fill >= LAYER + 512);
+        assert!(bounded.work - fill >= LAYER + 2048);
     }
 
     #[test]
