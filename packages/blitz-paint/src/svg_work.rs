@@ -5,24 +5,32 @@
 //! stroke's dashes are expanded by the renderer (0.0001 user units of period over 1000 units
 //! is ten million dashes). So the draw is counted where it is emitted, between
 //! anyrender_svg and the scene: path segments (dashes expanded), layers (clip, mask, filter,
-//! opacity) and glyphs. Past the limit nothing more is emitted, and the caller covers the
-//! image with the placeholder.
+//! opacity) and glyphs, and the area fills and layers cover in the band, which is what the
+//! renderer's time follows. Past the limit nothing more is emitted, the walk stops
+//! (`anyrender_svg::render_svg_tree_until`), and the caller covers the image with the
+//! placeholder. A wall-clock deadline per band backs the weights up.
 
 use anyrender::{
     AntiAliasing, BoxShadowKind, Filter, Glyph, MaskMode, NonUniformRoundedRect, NormalizedCoord,
     PaintRef, PaintScene, RenderContext,
 };
 use anyrender_svg::usvg;
-use kurbo::{Affine, PathEl, Shape, Stroke, Vec2};
+use kurbo::{Affine, PathEl, Rect, Shape, Stroke, Vec2};
 use peniko::{BlendMode, Color, Fill, FontData, StyleRef};
 use std::sync::Arc;
 
 /// Work units: one path segment as emitted.
 pub(crate) type Work = u64;
-/// A layer (clip, mask, opacity, blend): its pixels while it is open.
+/// A layer (clip, mask, opacity, blend), besides its area: opening and compositing it.
 const LAYER: Work = 2048;
-/// A layer with a filter: its pixels, and the filter's passes over them.
+/// A layer with a filter, besides its area.
 const FILTER_LAYER: Work = 16 * 1024;
+/// Device pixels a fill or stroke covers in the band, per unit of work.
+const FILL_PX: f64 = 128.0;
+/// Device pixels a layer covers in the band, per unit: composited when it closes.
+const LAYER_PX: f64 = 64.0;
+/// Device pixels a filtered layer covers in the band, per unit: each filter pass reads it.
+const FILTER_PX: f64 = 8.0;
 /// A glyph: its outline's segments.
 const GLYPH: Work = 64;
 /// The shortest dash period drawn, in device pixels: a shorter one is lengthened to it
@@ -33,9 +41,24 @@ const MIN_DASH_PERIOD: f64 = 1.0;
 pub(crate) const DRAW_WORK: Work = 200_000;
 /// The most work the SVG draws of one paint call (a band) may emit together.
 pub(crate) const BAND_WORK: Work = 400_000;
+/// The most time the SVG draws of one paint call may take, whatever the weights say (debug
+/// builds are many times slower).
+pub(crate) const BAND_TIME: std::time::Duration = if cfg!(debug_assertions) {
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::from_millis(50)
+};
 
-/// What a tree's draw emitted at a scale: its work, or `None` past `DRAW_WORK`.
-type Known = Option<Work>;
+/// What a tree's draw at a scale is known to emit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Known {
+    /// All of it: this much.
+    Done(Work),
+    /// Cut short by what the band had left: at least this much.
+    AtLeast(Work),
+    /// Past `DRAW_WORK`, or past the band's time: the placeholder.
+    Over,
+}
 
 thread_local! {
     /// Recent draws, so a tree over its limit is not traversed again in every band (and one
@@ -57,7 +80,10 @@ pub(crate) fn known(tree: &Arc<usvg::Tree>, scale: f64) -> Option<Known> {
 /// Remembers what drawing `tree` at `scale` emitted.
 pub(crate) fn remember(tree: &Arc<usvg::Tree>, scale: f64, known: Known) {
     DRAWS.with_borrow_mut(|draws| {
-        draws.retain(|(t, _, _)| t.strong_count() > 0);
+        draws.retain(|(t, s, _)| {
+            t.strong_count() > 0
+                && !(*s == scale.to_bits() && std::ptr::eq(t.as_ptr(), Arc::as_ptr(tree)))
+        });
         if draws.len() >= 256 {
             draws.remove(0);
         }
@@ -75,23 +101,44 @@ pub(crate) struct Bounded<'s, S: PaintScene> {
     inner: &'s mut S,
     pub(crate) work: Work,
     limit: Work,
+    /// The band painted, in scene coordinates: area outside it costs nothing.
+    band: Rect,
+    /// Past it, nothing more is emitted.
+    deadline: Option<std::time::Instant>,
+    pub(crate) timed_out: bool,
     /// Layers pushed and not popped while over the limit: their pops are dropped too.
     dropped_layers: usize,
 }
 
 impl<'s, S: PaintScene> Bounded<'s, S> {
-    pub(crate) fn new(inner: &'s mut S, limit: Work) -> Self {
+    pub(crate) fn new(
+        inner: &'s mut S,
+        limit: Work,
+        band: Rect,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
         Self {
             inner,
             work: 0,
             limit,
+            band,
+            deadline,
+            timed_out: false,
             dropped_layers: 0,
         }
     }
 
-    /// Whether the draw went past its limit.
+    /// Whether the draw went past its limit or its deadline.
     pub(crate) fn exceeded(&self) -> bool {
-        self.work > self.limit
+        self.work > self.limit || self.timed_out
+    }
+
+    /// Whether the walk should stop (checked before each node).
+    pub(crate) fn should_stop(&self) -> bool {
+        self.exceeded()
+            || self
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
     }
 
     /// Charges `work`; whether it may still be emitted.
@@ -99,8 +146,29 @@ impl<'s, S: PaintScene> Bounded<'s, S> {
         if self.exceeded() {
             return false;
         }
+        if self
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            self.timed_out = true;
+            return false;
+        }
         self.work = self.work.saturating_add(work);
         !self.exceeded()
+    }
+
+    /// Work for `px_per_unit` pixels of `shape`'s device bounds (grown by `grow`) in the band.
+    fn area(&self, shape: &impl Shape, transform: Affine, grow: f64, px_per_unit: f64) -> Work {
+        let bounds = transform
+            .transform_rect_bbox(shape.bounding_box().inflate(grow, grow))
+            .intersect(self.band);
+        let px = bounds.width().max(0.0) * bounds.height().max(0.0);
+        let units = (px / px_per_unit).ceil();
+        if units.is_finite() {
+            units as Work
+        } else {
+            Work::MAX
+        }
     }
 }
 
@@ -199,9 +267,9 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
         backdrop_filter: Option<Arc<Filter>>,
     ) {
         let work = if filter.is_some() || backdrop_filter.is_some() {
-            FILTER_LAYER
+            FILTER_LAYER + self.area(clip, transform, 0.0, FILTER_PX)
         } else {
-            LAYER
+            LAYER + self.area(clip, transform, 0.0, LAYER_PX)
         };
         if self.dropped_layers > 0 || self.exceeded() || !self.charge(work + segments(clip)) {
             self.dropped_layers += 1;
@@ -212,7 +280,10 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
     }
 
     fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
-        if self.dropped_layers > 0 || self.exceeded() || !self.charge(LAYER + segments(clip)) {
+        if self.dropped_layers > 0
+            || self.exceeded()
+            || !self.charge(LAYER + self.area(clip, transform, 0.0, LAYER_PX) + segments(clip))
+        {
             self.dropped_layers += 1;
             return;
         }
@@ -226,7 +297,10 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
         transform: Affine,
         clip: &impl Shape,
     ) {
-        if self.dropped_layers > 0 || self.exceeded() || !self.charge(LAYER + segments(clip)) {
+        if self.dropped_layers > 0
+            || self.exceeded()
+            || !self.charge(LAYER + self.area(clip, transform, 0.0, LAYER_PX) + segments(clip))
+        {
             self.dropped_layers += 1;
             return;
         }
@@ -254,7 +328,8 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
             return;
         }
         let (adjusted, work) = dashed(style, transform, shape);
-        if !self.charge(work) {
+        let area = self.area(shape, transform, style.width / 2.0 + 1.0, FILL_PX);
+        if !self.charge(work.saturating_add(area)) {
             return;
         }
         let style = adjusted.as_ref().unwrap_or(style);
@@ -277,7 +352,9 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
         shape: &impl Shape,
         anti_aliasing: AntiAliasing,
     ) {
-        if self.exceeded() || !self.charge(segments(shape) + 1) {
+        if self.exceeded()
+            || !self.charge(segments(shape) + 1 + self.area(shape, transform, 0.0, FILL_PX))
+        {
             return;
         }
         self.inner.fill(
@@ -361,7 +438,7 @@ mod tests {
         assert!((1000..2000).contains(&work), "{work}");
         // Past the limit nothing is emitted.
         let mut scene = Scene::new();
-        let mut bounded = Bounded::new(&mut scene, 100);
+        let mut bounded = Bounded::new(&mut scene, 100, Rect::new(0.0, 0.0, 1000.0, 1000.0), None);
         bounded.stroke(
             &stroke,
             Affine::IDENTITY,
@@ -377,7 +454,7 @@ mod tests {
     fn layers_past_the_limit_are_dropped_with_their_pops() {
         let mut scene = Scene::new();
         let rect = kurbo::Rect::new(0.0, 0.0, 9.0, 9.0);
-        let mut bounded = Bounded::new(&mut scene, LAYER + 10);
+        let mut bounded = Bounded::new(&mut scene, LAYER + 10, Rect::new(0.0, 0.0, 9.0, 9.0), None);
         bounded.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &rect);
         bounded.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &rect);
         bounded.fill(
@@ -392,5 +469,59 @@ mod tests {
         bounded.pop_layer();
         assert!(bounded.exceeded());
         assert_eq!(bounded.dropped_layers, 0);
+    }
+
+    #[test]
+    fn fills_and_layers_are_counted_by_their_area_in_the_band() {
+        let mut scene = Scene::new();
+        let band = Rect::new(0.0, 0.0, 1024.0, 32.0);
+        let big = Rect::new(0.0, 0.0, 1024.0, 600.0);
+        let mut bounded = Bounded::new(&mut scene, Work::MAX, band, None);
+        bounded.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &big,
+            AntiAliasing::Enabled,
+        );
+        // Only the band's 1024 x 32 pixels count.
+        let fill = bounded.work;
+        assert!((256..300).contains(&fill), "{fill}");
+        bounded.push_layer(
+            Fill::NonZero,
+            BlendMode::default(),
+            0.5,
+            Affine::IDENTITY,
+            &big,
+            None,
+            None,
+        );
+        bounded.pop_layer();
+        assert!(bounded.work - fill >= LAYER + 512);
+    }
+
+    #[test]
+    fn a_draw_stops_at_its_deadline() {
+        let mut scene = Scene::new();
+        let past = std::time::Instant::now();
+        let mut bounded = Bounded::new(
+            &mut scene,
+            Work::MAX,
+            Rect::new(0.0, 0.0, 9.0, 9.0),
+            Some(past),
+        );
+        assert!(bounded.should_stop());
+        let rect = Rect::new(0.0, 0.0, 9.0, 9.0);
+        bounded.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &rect,
+            AntiAliasing::Enabled,
+        );
+        assert!(bounded.timed_out && bounded.exceeded());
+        assert!(scene.commands.is_empty());
     }
 }

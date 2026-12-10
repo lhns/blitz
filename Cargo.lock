@@ -309,11 +309,10 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "anyrender"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fb671c97c38d56a3cb01f9f7ba1eaaf5dadddcce6c3acda7420bf601050ff77"
+version = "0.15.1"
+source = "git+https://github.com/lhns/anyrender?rev=3a880815403ce60bb39675431ccd69a106f306bd#3a880815403ce60bb39675431ccd69a106f306bd"
 dependencies = [
- "image_filters_types",
+ "image_filters_types 0.1.0 (git+https://github.com/lhns/anyrender?rev=3a880815403ce60bb39675431ccd69a106f306bd)",
  "kurbo",
  "peniko",
  "raw-window-handle",
@@ -376,8 +375,7 @@ dependencies = [
 [[package]]
 name = "anyrender_svg"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d548104856232922435812de8ad889d44494c6d076ae06704f9bdd451edeea74"
+source = "git+https://github.com/lhns/anyrender?rev=3a880815403ce60bb39675431ccd69a106f306bd#3a880815403ce60bb39675431ccd69a106f306bd"
 dependencies = [
  "anyrender",
  "image",
@@ -395,7 +393,7 @@ dependencies = [
  "anyrender",
  "bytemuck",
  "debug_timer 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "image_filters_types",
+ "image_filters_types 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "kurbo",
  "peniko",
  "rgb",
@@ -853,7 +851,7 @@ dependencies = [
  "regex",
  "rustc-hash 2.1.3",
  "shlex",
- "syn 3.0.6",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2234,7 +2232,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.6",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4404,6 +4402,16 @@ name = "image_filters_types"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9184827780888f6c0f664837d309ac0d2f0adb05f313ab9fed8a00c0bb042f21"
+dependencies = [
+ "kurbo",
+ "peniko",
+ "smallvec",
+]
+
+[[package]]
+name = "image_filters_types"
+version = "0.1.0"
+source = "git+https://github.com/lhns/anyrender?rev=3a880815403ce60bb39675431ccd69a106f306bd#3a880815403ce60bb39675431ccd69a106f306bd"
 dependencies = [
  "kurbo",
  "peniko",
@@ -8292,7 +8300,7 @@ checksum = "0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb"
 [[package]]
 name = "svgtypes"
 version = "0.16.2"
-source = "git+https://github.com/lhns/resvg?rev=d1d857d419d7efad455d72be644be42ac6f84bd7#d1d857d419d7efad455d72be644be42ac6f84bd7"
+source = "git+https://github.com/lhns/resvg?rev=78e8bd83888ff9e3504c56fa957548d3a63bd528#78e8bd83888ff9e3504c56fa957548d3a63bd528"
 dependencies = [
  "kurbo",
  "siphasher",
@@ -9156,7 +9164,7 @@ dependencies = [
 [[package]]
 name = "usvg"
 version = "0.50.0"
-source = "git+https://github.com/lhns/resvg?rev=d1d857d419d7efad455d72be644be42ac6f84bd7#d1d857d419d7efad455d72be644be42ac6f84bd7"
+source = "git+https://github.com/lhns/resvg?rev=78e8bd83888ff9e3504c56fa957548d3a63bd528#78e8bd83888ff9e3504c56fa957548d3a63bd528"
 dependencies = [
  "base64 0.23.1",
  "data-url",
