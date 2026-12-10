@@ -34,6 +34,11 @@ const LAYER_PX: f64 = 16.0;
 const FILTER_PX: f64 = 2.0;
 /// A glyph: its outline's segments.
 const GLYPH: Work = 64;
+/// A stroked segment: the renderer expands it into an outline and its tiles (a 70,000
+/// segment path stroked held about 690 B a segment while painting).
+const STROKE_SEGMENT: Work = 14;
+/// A filled segment: its tiles.
+const FILL_SEGMENT: Work = 2;
 /// The shortest dash period drawn, in device pixels: a shorter one is lengthened to it
 /// before the renderer expands it (shorter dashes are not visible apart anyway).
 const MIN_DASH_PERIOD: f64 = 1.0;
@@ -42,6 +47,12 @@ const MIN_DASH_PERIOD: f64 = 1.0;
 pub(crate) const DRAW_WORK: Work = 200_000;
 /// The most work the SVG draws of one paint call (a band) may emit together.
 pub(crate) const BAND_WORK: Work = 400_000;
+/// The most time the SVG draws of one frame (all its paint calls) may take.
+pub(crate) const FRAME_TIME: std::time::Duration = if cfg!(debug_assertions) {
+    std::time::Duration::from_secs(3)
+} else {
+    std::time::Duration::from_millis(150)
+};
 /// The most time the SVG draws of one paint call may take, whatever the weights say (debug
 /// builds are many times slower).
 pub(crate) const BAND_TIME: std::time::Duration = if cfg!(debug_assertions) {
@@ -73,9 +84,20 @@ pub(crate) fn known(tree: &Arc<usvg::Tree>, scale: f64) -> Option<Known> {
     DRAWS.with_borrow(|draws| {
         draws
             .iter()
-            .find(|(t, s, _)| *s == scale.to_bits() && std::ptr::eq(t.as_ptr(), Arc::as_ptr(tree)))
+            .find(|(t, s, _)| {
+                (*s == scale.to_bits() || *s == ANY_SCALE)
+                    && std::ptr::eq(t.as_ptr(), Arc::as_ptr(tree))
+            })
             .map(|&(_, _, k)| k)
     })
+}
+
+/// Stands for every scale: a tree that ran out of time is over at all of them.
+const ANY_SCALE: u64 = u64::MAX;
+
+/// Remembers that `tree` ran out of time: the placeholder at every scale from now on.
+pub(crate) fn remember_timed_out(tree: &Arc<usvg::Tree>) {
+    remember(tree, f64::from_bits(ANY_SCALE), Known::Over);
 }
 
 /// Remembers what drawing `tree` at `scale` emitted.
@@ -217,7 +239,7 @@ fn segments(shape: &impl Shape) -> Work {
 /// `style` with its dash period at least `MIN_DASH_PERIOD` device pixels, and the segments
 /// the renderer expands its stroke of `shape` to.
 fn dashed(style: &Stroke, transform: Affine, shape: &impl Shape) -> (Option<Stroke>, Work) {
-    let base = 2 * segments(shape) + 2;
+    let base = STROKE_SEGMENT * segments(shape) + 2;
     if style.dash_pattern.is_empty() {
         return (None, base);
     }
@@ -382,7 +404,9 @@ impl<S: PaintScene> PaintScene for Bounded<'_, S> {
         anti_aliasing: AntiAliasing,
     ) {
         if self.exceeded()
-            || !self.charge(segments(shape) + 1 + self.area(shape, transform, 0.0, FILL_PX))
+            || !self.charge(
+                FILL_SEGMENT * segments(shape) + 1 + self.area(shape, transform, 0.0, FILL_PX),
+            )
         {
             return;
         }

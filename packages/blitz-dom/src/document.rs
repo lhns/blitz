@@ -279,6 +279,9 @@ pub struct BaseDocument {
     /// What SVG images may cost per paint call (`set_svg_paint_allowance`).
     #[cfg(feature = "svg")]
     pub(crate) svg_paint_allowance: Option<u64>,
+    /// What the SVG draws of the frame being painted took (`add_svg_frame_time`).
+    #[cfg(feature = "svg")]
+    pub(crate) svg_frame_time: std::cell::Cell<std::time::Duration>,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -564,6 +567,8 @@ impl BaseDocument {
             svg_limits: None,
             #[cfg(feature = "svg")]
             svg_paint_allowance: None,
+            #[cfg(feature = "svg")]
+            svg_frame_time: std::cell::Cell::new(std::time::Duration::ZERO),
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
@@ -2599,6 +2604,21 @@ impl BaseDocument {
     #[cfg(feature = "svg")]
     pub fn set_svg_paint_allowance(&mut self, allowance: Option<u64>) {
         self.svg_paint_allowance = allowance;
+        // A new frame: its SVG draws start with no time spent.
+        self.svg_frame_time.set(std::time::Duration::ZERO);
+    }
+
+    /// What the SVG draws of the frame being painted took so far (since
+    /// `set_svg_paint_allowance`, which an embedder calls for each frame).
+    #[cfg(feature = "svg")]
+    pub fn svg_frame_time(&self) -> std::time::Duration {
+        self.svg_frame_time.get()
+    }
+
+    /// Adds an SVG draw's time to the frame's.
+    #[cfg(feature = "svg")]
+    pub fn add_svg_frame_time(&self, took: std::time::Duration) {
+        self.svg_frame_time.set(self.svg_frame_time.get() + took);
     }
 
     #[cfg(feature = "svg")]

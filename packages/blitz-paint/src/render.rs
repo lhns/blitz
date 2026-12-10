@@ -348,7 +348,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // With an allowance (the embedder bounds SVG paint), past the paint call's allowance
         // the grey placeholder stands for the image; within it, the draw's work is bounded
         // too (`svg_work`).
-        use crate::svg_work::{BAND_TIME, BAND_WORK, Bounded, DRAW_WORK, Known};
+        use crate::svg_work::{BAND_TIME, BAND_WORK, Bounded, DRAW_WORK, FRAME_TIME, Known};
         let mut limit = None;
         let scale = crate::svg_work::transform_scale(transform);
         let band = Rect::new(
@@ -360,7 +360,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if let Some(allowance) = self.dom.svg_paint_allowance() {
             let spent = self.svg_painted.get().saturating_add(svg.cost);
             let left = BAND_WORK.saturating_sub(self.svg_work.get());
-            let time_left = BAND_TIME.saturating_sub(self.svg_time.get());
+            let time_left = BAND_TIME
+                .saturating_sub(self.svg_time.get())
+                .min(FRAME_TIME.saturating_sub(self.dom.svg_frame_time()));
             // Known from an earlier draw at this scale: over its limit, or over what the
             // band has left, without walking it again.
             let fits = match crate::svg_work::known(&svg.tree, scale) {
@@ -374,7 +376,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 return;
             }
             self.svg_painted.set(spent);
-            limit = Some((DRAW_WORK.min(left), std::time::Instant::now() + time_left));
+            limit = Some((DRAW_WORK.min(left), time_left));
         }
         let mut exceeded = false;
         // `1.0 - EPSILON` stops the layer from being demoted to a non-isolating clip layer.
@@ -388,8 +390,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
             None,
             |scene| match limit {
-                Some((limit, deadline)) => {
+                Some((limit, time_left)) => {
                     let start = std::time::Instant::now();
+                    let deadline = start + time_left;
                     let mut bounded = Bounded::new(scene, limit, band, Some(deadline));
                     anyrender_svg::render_svg_tree_until(&mut bounded, tree, transform, |b| {
                         b.should_stop()
@@ -399,11 +402,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     exceeded = bounded.exceeded() || timed_out;
                     let work = bounded.work.min(limit);
                     self.svg_work.set(self.svg_work.get().saturating_add(work));
-                    self.svg_time.set(self.svg_time.get() + start.elapsed());
+                    let took = start.elapsed();
+                    self.svg_time.set(self.svg_time.get() + took);
+                    self.dom.add_svg_frame_time(took);
                     // Past the draw's own limit or the band's time it is the placeholder at
                     // this scale from now on; cut short by what the band had left, it may fit
                     // a band with more.
-                    let known = if timed_out || (exceeded && limit == DRAW_WORK) {
+                    // Out of time with at least half a band's time to itself: too slow at any
+                    // scale. With less (the frame's time nearly spent), it may fit a later frame.
+                    let too_slow = timed_out && time_left >= BAND_TIME / 2;
+                    if too_slow {
+                        crate::svg_work::remember_timed_out(&svg.tree);
+                    }
+                    let known = if too_slow || (exceeded && !timed_out && limit == DRAW_WORK) {
                         Known::Over
                     } else if exceeded {
                         Known::AtLeast(work)
