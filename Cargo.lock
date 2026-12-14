@@ -310,7 +310,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 [[package]]
 name = "anyrender"
 version = "0.15.1"
-source = "git+https://github.com/lhns/anyrender?rev=3a880815403ce60bb39675431ccd69a106f306bd#3a880815403ce60bb39675431ccd69a106f306bd"
+source = "git+https://github.com/lhns/anyrender?rev=95638eeb78cda6521c76ef03af7bffc6b3d3db8f#95638eeb78cda6521c76ef03af7bffc6b3d3db8f"
 dependencies = [
  "image_filters_types",
  "kurbo",
@@ -375,7 +375,7 @@ dependencies = [
 [[package]]
 name = "anyrender_svg"
 version = "0.16.0"
-source = "git+https://github.com/lhns/anyrender?rev=3a880815403ce60bb39675431ccd69a106f306bd#3a880815403ce60bb39675431ccd69a106f306bd"
+source = "git+https://github.com/lhns/anyrender?rev=95638eeb78cda6521c76ef03af7bffc6b3d3db8f#95638eeb78cda6521c76ef03af7bffc6b3d3db8f"
 dependencies = [
  "anyrender",
  "image",
@@ -4400,7 +4400,7 @@ dependencies = [
 [[package]]
 name = "image_filters_types"
 version = "0.1.0"
-source = "git+https://github.com/lhns/anyrender?rev=3a880815403ce60bb39675431ccd69a106f306bd#3a880815403ce60bb39675431ccd69a106f306bd"
+source = "git+https://github.com/lhns/anyrender?rev=95638eeb78cda6521c76ef03af7bffc6b3d3db8f#95638eeb78cda6521c76ef03af7bffc6b3d3db8f"
 dependencies = [
  "kurbo",
  "peniko",

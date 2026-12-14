@@ -394,9 +394,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     let start = std::time::Instant::now();
                     let deadline = start + time_left;
                     let mut bounded = Bounded::new(scene, limit, band, Some(deadline));
-                    anyrender_svg::render_svg_tree_until(&mut bounded, tree, transform, |b| {
-                        b.should_stop()
-                    });
+                    anyrender_svg::render_svg_tree_until(
+                        &mut bounded,
+                        tree,
+                        transform,
+                        |b, node| b.should_stop_at(node),
+                    );
                     let timed_out =
                         bounded.timed_out || (bounded.should_stop() && !bounded.exceeded());
                     exceeded = bounded.exceeded() || timed_out;

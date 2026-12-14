@@ -133,6 +133,8 @@ pub(crate) struct Bounded<'s, S: PaintScene> {
     /// Past it, nothing more is emitted.
     deadline: Option<std::time::Instant>,
     pub(crate) timed_out: bool,
+    /// A path too large for what is left was met (`should_stop_at`).
+    oversize: std::cell::Cell<bool>,
     /// Layers pushed and not popped while over the limit: their pops are dropped too.
     dropped_layers: usize,
 }
@@ -151,13 +153,34 @@ impl<'s, S: PaintScene> Bounded<'s, S> {
             band,
             deadline,
             timed_out: false,
+            oversize: std::cell::Cell::new(false),
             dropped_layers: 0,
         }
     }
 
     /// Whether the draw went past its limit or its deadline.
     pub(crate) fn exceeded(&self) -> bool {
-        self.work > self.limit || self.timed_out
+        self.work > self.limit || self.timed_out || self.oversize.get()
+    }
+
+    /// Whether the walk should stop before `node`: past the limit or the deadline, or a path
+    /// whose segments alone would take it past the limit (stopped before it is converted).
+    pub(crate) fn should_stop_at(&self, node: &usvg::Node) -> bool {
+        if self.should_stop() {
+            return true;
+        }
+        if let usvg::Node::Path(path) = node
+            && path.is_visible()
+        {
+            let segments = path.data().len() as Work;
+            let per = path.fill().map_or(0, |_| FILL_SEGMENT)
+                + path.stroke().map_or(0, |_| STROKE_SEGMENT);
+            if self.work.saturating_add(per.saturating_mul(segments)) > self.limit {
+                self.oversize.set(true);
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether the walk should stop (checked before each node).
