@@ -97,6 +97,10 @@ const ANY_SCALE: u64 = u64::MAX;
 
 /// Remembers that `tree` ran out of time: the placeholder at every scale from now on.
 pub(crate) fn remember_timed_out(tree: &Arc<usvg::Tree>) {
+    // What was known at single scales no longer counts.
+    DRAWS.with_borrow_mut(|draws| {
+        draws.retain(|(t, _, _)| !std::ptr::eq(t.as_ptr(), Arc::as_ptr(tree)))
+    });
     remember(tree, f64::from_bits(ANY_SCALE), Known::Over);
 }
 
