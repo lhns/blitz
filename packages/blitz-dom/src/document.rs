@@ -647,9 +647,7 @@ impl BaseDocument {
         // The default sheet's `@media (scripting)` rule never applies: Servo's Stylo has no
         // `scripting` media feature.
         if config.scripting {
-            doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(
-                "noscript { display: none !important; }",
-            ));
+            doc.add_user_agent_stylesheet(UserAgentStylesheet::scripting_sheet());
         }
 
         // Stylo data on the root node container is needed to render the node

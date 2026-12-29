@@ -45,6 +45,15 @@ impl UserAgentStylesheet {
         SHEET.clone()
     }
 
+    /// `noscript { display: none !important; }`, for documents whose scripts run
+    /// ([`crate::DocumentConfig::scripting`]). One sheet per process, like the default one, so
+    /// Stylo's cache of UA cascade data serves every such document.
+    pub fn scripting_sheet() -> Self {
+        static SHEET: LazyLock<UserAgentStylesheet> =
+            LazyLock::new(|| UserAgentStylesheet::parse("noscript { display: none !important; }"));
+        SHEET.clone()
+    }
+
     pub fn sheet(&self) -> &DocumentStyleSheet {
         &self.0
     }
