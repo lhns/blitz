@@ -1517,7 +1517,7 @@ impl BaseDocument {
     }
 
     pub fn remove_user_agent_stylesheet(&mut self, sheet: &UserAgentStylesheet) {
-        if self.useragent_stylesheets().any(|s| *s == sheet.0) {
+        if self.has_builtin_sheet(sheet) {
             self.stylist
                 .remove_stylesheet(sheet.0.clone(), &self.guard.read());
         }
@@ -1540,6 +1540,16 @@ impl BaseDocument {
             .filter_map(|i| self.stylist.sheet_at(Origin::UserAgent, i))
     }
 
+    /// Whether `sheet` is among the document's user-agent sheets, or its user-origin ones
+    /// ([`UserAgentStylesheet::scripting_sheet`] is one).
+    fn has_builtin_sheet(&self, sheet: &UserAgentStylesheet) -> bool {
+        [Origin::UserAgent, Origin::User].into_iter().any(|origin| {
+            (0..self.stylist.sheet_count(origin))
+                .filter_map(|i| self.stylist.sheet_at(origin, i))
+                .any(|s| *s == sheet.0)
+        })
+    }
+
     /// Whether scripts run in the document ([`DocumentConfig::scripting`]).
     pub fn scripting_enabled(&self) -> bool {
         self.nodes.scripting()
@@ -1547,7 +1557,7 @@ impl BaseDocument {
 
     /// Append a user-agent stylesheet. Adding a sheet that is already present is a no-op.
     pub fn add_user_agent_stylesheet(&mut self, sheet: UserAgentStylesheet) {
-        if self.useragent_stylesheets().any(|s| *s == sheet.0) {
+        if self.has_builtin_sheet(&sheet) {
             return;
         }
         self.stylist.append_stylesheet(sheet.0, &self.guard.read());
@@ -4292,5 +4302,28 @@ mod change_tracking_tests {
         doc.clear_changes();
         doc.clear_focus();
         assert!(doc.has_changes());
+    }
+}
+
+#[cfg(test)]
+mod scripting_sheet_tests {
+    use super::*;
+
+    #[test]
+    fn the_scripting_sheet_is_added_once_and_removed() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            scripting: true,
+            ..Default::default()
+        });
+        let users = |d: &BaseDocument| d.stylist.sheet_count(Origin::User);
+        assert_eq!(users(&doc), 1);
+        doc.add_user_agent_stylesheet(UserAgentStylesheet::scripting_sheet());
+        assert_eq!(users(&doc), 1);
+        doc.remove_user_agent_stylesheet(&UserAgentStylesheet::scripting_sheet());
+        assert_eq!(users(&doc), 0);
+        assert!(
+            !BaseDocument::new(DocumentConfig::default())
+                .has_builtin_sheet(&UserAgentStylesheet::scripting_sheet())
+        );
     }
 }
