@@ -521,7 +521,8 @@ impl BaseDocument {
         let device = make_device(&viewport, media_type.clone(), font_ctx.clone());
         let stylist = Stylist::new(device, QuirksMode::NoQuirks);
         let snapshots = SnapshotMap::new();
-        let nodes = Box::new(NodeTree::new());
+        let mut nodes = Box::new(NodeTree::new());
+        nodes.scripting = config.scripting;
         let guard = SharedRwLock::new();
         let nodes_to_id = HashMap::new();
 
@@ -642,6 +643,13 @@ impl BaseDocument {
 
         for sheet in config.ua_stylesheets {
             doc.add_user_agent_stylesheet(sheet);
+        }
+        // The default sheet's `@media (scripting)` rule never applies: Servo's Stylo has no
+        // `scripting` media feature.
+        if config.scripting {
+            doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(
+                "noscript { display: none !important; }",
+            ));
         }
 
         // Stylo data on the root node container is needed to render the node
@@ -1532,6 +1540,11 @@ impl BaseDocument {
     pub fn useragent_stylesheets(&self) -> impl Iterator<Item = &DocumentStyleSheet> {
         (0..self.stylist.sheet_count(Origin::UserAgent))
             .filter_map(|i| self.stylist.sheet_at(Origin::UserAgent, i))
+    }
+
+    /// Whether scripts run in the document ([`DocumentConfig::scripting`]).
+    pub fn scripting_enabled(&self) -> bool {
+        self.nodes.scripting()
     }
 
     /// Append a user-agent stylesheet. Adding a sheet that is already present is a no-op.

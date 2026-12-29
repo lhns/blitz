@@ -206,13 +206,15 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             Self::parse_xml_into_mutator(mutr, html);
         } else {
             // Parse as HTML
+            // With scripting on, `<noscript>` is raw text (DocumentConfig::scripting).
+            let scripting_enabled = mutr.doc.scripting_enabled();
             let mut sink = DocumentHtmlParser::new(mutr);
             sink.is_xml = false;
             let opts = ParseOpts {
                 tokenizer: TokenizerOpts::default(),
                 tree_builder: TreeBuilderOpts {
                     exact_errors: false,
-                    scripting_enabled: false, // Enables parsing of <noscript> tags
+                    scripting_enabled,
                     iframe_srcdoc: false,
                     drop_doctype: true,
                     quirks_mode: QuirksMode::NoQuirks,
@@ -270,13 +272,14 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
         element_id: NodeId,
         html: &str,
     ) {
+        let scripting_enabled = mutr.doc.scripting_enabled();
         let sink = DocumentHtmlParser::new(mutr);
 
         let opts = ParseOpts {
             tokenizer: TokenizerOpts::default(),
             tree_builder: TreeBuilderOpts {
                 exact_errors: false,
-                scripting_enabled: false, // Enables parsing of <noscript> tags
+                scripting_enabled,
                 iframe_srcdoc: false,
                 drop_doctype: true,
                 quirks_mode: QuirksMode::NoQuirks,
@@ -600,5 +603,57 @@ mod until_tests {
                 .repeat(5000)
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod scripting_tests {
+    use crate::{DocumentHtmlParser, HtmlDocument};
+    use blitz_dom::DocumentConfig;
+
+    const PAGE: &str = "<!DOCTYPE html><body><noscript><p id=n>Enable <b>scripts</b></p></noscript><div id=d></div></body>";
+
+    fn doc(scripting: bool) -> blitz_dom::BaseDocument {
+        let config = DocumentConfig {
+            scripting,
+            ..Default::default()
+        };
+        HtmlDocument::from_html(PAGE, config).into_inner()
+    }
+
+    fn noscript_html(doc: &blitz_dom::BaseDocument) -> String {
+        let n = doc.query_selector("noscript").unwrap().unwrap();
+        doc.get_node(n).unwrap().outer_html()
+    }
+
+    #[test]
+    fn noscript_is_markup_without_scripting() {
+        let doc = doc(false);
+        assert!(!doc.scripting_enabled());
+        assert!(doc.get_element_by_id("n").is_some());
+        assert_eq!(
+            noscript_html(&doc),
+            "<noscript><p id=\"n\">Enable <b>scripts</b></p></noscript>"
+        );
+    }
+
+    #[test]
+    fn noscript_is_raw_text_with_scripting_in_documents_and_fragments() {
+        let mut doc = doc(true);
+        assert!(doc.scripting_enabled());
+        assert!(doc.get_element_by_id("n").is_none());
+        assert_eq!(
+            noscript_html(&doc),
+            "<noscript><p id=n>Enable <b>scripts</b></p></noscript>"
+        );
+        let d = doc.get_element_by_id("d").unwrap();
+        let mut mutr = doc.mutate();
+        DocumentHtmlParser::parse_inner_html_into_mutator(
+            &mut mutr,
+            d,
+            "<noscript><i id=i>x</i></noscript>",
+        );
+        drop(mutr);
+        assert!(doc.get_element_by_id("i").is_none());
     }
 }

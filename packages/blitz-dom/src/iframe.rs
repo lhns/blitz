@@ -74,6 +74,8 @@ impl BaseDocument {
             subdocument_depth: self.subdocument_depth + 1,
             image_pixel_ratio: self.image_pixel_ratio,
             image_types: Some(self.image_types),
+            // No script runs in a sub-document.
+            scripting: false,
             // A sub-document is a separate devtools target with its own provider
             #[cfg(feature = "devtools")]
             devtools_provider: None,

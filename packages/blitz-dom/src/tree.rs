@@ -48,6 +48,9 @@ pub struct NodeTree {
     /// state), and never cleared: walks that count that state can skip it on pages without.
     #[cfg(feature = "shadow-dom")]
     shadow_state_seen: std::sync::atomic::AtomicBool,
+    /// The document's scripting flag ([`crate::DocumentConfig::scripting`]), here so that
+    /// every node (the serializer) can read it.
+    pub(crate) scripting: bool,
 }
 
 impl NodeTree {
@@ -60,7 +63,14 @@ impl NodeTree {
             shadow_root_count: 0,
             #[cfg(feature = "shadow-dom")]
             shadow_state_seen: std::sync::atomic::AtomicBool::new(false),
+            scripting: false,
         }
+    }
+
+    /// Whether scripts run in the document ([`crate::DocumentConfig::scripting`]).
+    #[inline]
+    pub fn scripting(&self) -> bool {
+        self.scripting
     }
 
     /// Whether any node ever had out-of-line shadow state (see [`crate::Node::shadow`]).

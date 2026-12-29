@@ -74,6 +74,10 @@ pub struct DocumentConfig {
     /// Whether the embedder decodes images of a MIME type (lower case, no parameters), for
     /// `<source type>`. Defaults to [`crate::responsive::default_image_type`].
     pub image_types: Option<fn(&str) -> bool>,
+    /// The HTML spec's scripting flag: whether scripts run in this document. With it,
+    /// `<noscript>` is parsed and serialized as raw text and is not rendered. Defaults to
+    /// `false` (as the parser always ran before).
+    pub scripting: bool,
     /// Devtools provider notified of DOM mutations (e.g. by a remote inspector)
     #[cfg(feature = "devtools")]
     pub devtools_provider: Option<Arc<dyn DevtoolsProvider>>,
@@ -97,6 +101,7 @@ impl Default for DocumentConfig {
             subdocument_depth: 0,
             image_pixel_ratio: None,
             image_types: None,
+            scripting: false,
             #[cfg(feature = "devtools")]
             devtools_provider: None,
         }
