@@ -20,6 +20,10 @@ pub struct UserAgentStylesheet(pub(crate) DocumentStyleSheet);
 
 impl UserAgentStylesheet {
     pub fn parse(css: &str) -> Self {
+        Self::parse_as(css, Origin::UserAgent)
+    }
+
+    fn parse_as(css: &str, origin: Origin) -> Self {
         // Pref-gated UA declarations must be enabled before parsing.
         init_stylo_prefs();
 
@@ -27,7 +31,7 @@ impl UserAgentStylesheet {
         let data = Stylesheet::from_str(
             css,
             DocumentUrl::default().url_extra_data(),
-            Origin::UserAgent,
+            origin,
             ServoArc::new(lock.wrap(MediaList::empty())),
             lock,
             None,
@@ -46,11 +50,14 @@ impl UserAgentStylesheet {
     }
 
     /// `noscript { display: none !important; }`, for documents whose scripts run
-    /// ([`crate::DocumentConfig::scripting`]). One sheet per process, like the default one, so
-    /// Stylo's cache of UA cascade data serves every such document.
+    /// ([`crate::DocumentConfig::scripting`]). A user-origin sheet: only the UA's own
+    /// `!important` rules outrank it, and Stylo's cached UA cascade data does not include it,
+    /// so documents with and without it share that data (as a second UA sheet, each set had
+    /// its own and the default sheet's data was built again on a switch).
     pub fn scripting_sheet() -> Self {
-        static SHEET: LazyLock<UserAgentStylesheet> =
-            LazyLock::new(|| UserAgentStylesheet::parse("noscript { display: none !important; }"));
+        static SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
+            UserAgentStylesheet::parse_as("noscript { display: none !important; }", Origin::User)
+        });
         SHEET.clone()
     }
 
