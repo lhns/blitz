@@ -53,7 +53,7 @@ use style::computed_value_flags::ComputedValueFlags;
 use style::data::{ElementData as StyloElementData, ElementStyles};
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::MediaType;
-use style::properties::ComputedValues;
+use style::properties::{ComputedValues, Importance};
 use style::properties::style_structs::Font;
 use style::selector_parser::{PseudoElement, ServoElementSnapshot};
 use style::servo_arc::Arc as ServoArc;
@@ -1067,16 +1067,35 @@ impl BaseDocument {
     }
 
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
+        self.set_style_property_with_priority(node_id, name, value, false);
+    }
+
+    /// `set_style_property` with CSSOM's priority (`important`). Returns whether the block
+    /// changed; a write that changes nothing leaves the node alone.
+    pub fn set_style_property_with_priority(
+        &mut self,
+        node_id: NodeId,
+        name: &str,
+        value: &str,
+        important: bool,
+    ) -> bool {
+        let importance = if important {
+            Importance::Important
+        } else {
+            Importance::Normal
+        };
         let node = &mut self.nodes[node_id];
         let did_change = node.element_data_mut().unwrap().set_style_property(
             name,
             value,
+            importance,
             &self.guard,
             self.url.url_extra_data(),
         );
         if did_change {
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         }
+        did_change
     }
 
     pub fn remove_style_property(&mut self, node_id: NodeId, name: &str) {

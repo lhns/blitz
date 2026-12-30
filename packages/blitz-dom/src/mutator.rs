@@ -621,9 +621,53 @@ impl DocumentMutator<'_> {
     }
 
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
+        self.set_style_property_with_priority(node_id, name, value, false);
+    }
+
+    /// `set_style_property` with CSSOM's priority; returns whether the block changed.
+    pub fn set_style_property_with_priority(
+        &mut self,
+        node_id: NodeId,
+        name: &str,
+        value: &str,
+        important: bool,
+    ) -> bool {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
-        self.doc.set_style_property(node_id, name, value);
+        let changed = self
+            .doc
+            .set_style_property_with_priority(node_id, name, value, important);
+        self.mutations_occurred |= node_is_in_document && changed;
+        changed
+    }
+
+    /// Sets the text of the `style` attribute without parsing it into the declaration block:
+    /// for an owner that changed the block through `set_style_property` and keeps the
+    /// attribute in step (CSSOM's "update style attribute"). Snapshots the node and
+    /// invalidates as `set_attribute` does, so `[style]` and `[style*=..]` rules follow.
+    pub fn set_style_attribute_text(&mut self, node_id: NodeId, text: &str) {
+        let name = QualName::new(None, ns!(), local_name!("style"));
+        let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        if node_is_in_document {
+            self.doc.snapshot_node(node_id, &name.local);
+            self.restyle_for_attribute_change(node_id, &name.local);
+        }
+        #[cfg(feature = "shadow-dom")]
+        self.doc.shadow_note_attribute_change(node_id, &name.local);
+        let NodeData::Element(ref mut element) = self.doc.nodes[node_id].data else {
+            return;
+        };
+        element.attrs.set(name.clone(), text);
+        element.presentational_hints.take();
         self.mutations_occurred |= node_is_in_document;
+        if node_is_in_document {
+            devtools!(
+                self,
+                MutationRecord::AttributeChanged(AttributeChanged {
+                    node_id,
+                    name: blitz_traits::SmolStr::new(&*name.local),
+                })
+            );
+        }
     }
 
     pub fn remove_style_property(&mut self, node_id: NodeId, name: &str) {

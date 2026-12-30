@@ -12,7 +12,10 @@ use std::sync::{Arc, OnceLock};
 use crate::stylo::PresentationalHints;
 use style::Atom;
 use style::parser::ParserContext;
-use style::properties::{Importance, PropertyDeclaration, PropertyId, SourcePropertyDeclaration};
+use style::properties::declaration_block::SourcePropertyDeclarationUpdate;
+use style::properties::{
+    Importance, PropertyDeclaration, PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration,
+};
 use style::stylesheets::{DocumentStyleSheet, Origin, UrlExtraData};
 use style::values::computed::Display as StyloDisplay;
 use style::{
@@ -755,6 +758,7 @@ impl ElementData {
         &mut self,
         name: &str,
         value: &str,
+        importance: Importance,
         guard: &SharedRwLock,
         url_extra_data: UrlExtraData,
     ) -> bool {
@@ -788,9 +792,32 @@ impl ElementData {
             return false;
         };
 
+        // As Gecko's nsDOMCSSDeclaration: find what would change under the read lock, and
+        // report no change (so no restyle) if nothing does; else update in place, so a
+        // declaration keeps its position and a normal write replaces an important one.
+        let mut updates = SourcePropertyDeclarationUpdate::default();
+        match &self.style_attribute {
+            Some(arc) => {
+                let read = guard.read();
+                let block = arc.read_with(&read);
+                if !block.prepare_for_update(&source_property_declaration, importance, &mut updates)
+                {
+                    return false;
+                }
+            }
+            None => {
+                if !PropertyDeclarationBlock::new().prepare_for_update(
+                    &source_property_declaration,
+                    importance,
+                    &mut updates,
+                ) {
+                    return false;
+                }
+            }
+        }
         self.mutable_style_attribute(guard)
             .write_with(&mut guard.write())
-            .extend(source_property_declaration.drain(), Importance::Normal);
+            .update(source_property_declaration.drain(), importance, &mut updates);
 
         true
     }
