@@ -14,7 +14,7 @@ use style::Atom;
 use style::parser::ParserContext;
 use style::properties::declaration_block::SourcePropertyDeclarationUpdate;
 use style::properties::{
-    Importance, PropertyDeclaration, PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration,
+    Importance, PropertyDeclaration, PropertyId, SourcePropertyDeclaration,
 };
 use style::stylesheets::{DocumentStyleSheet, Origin, UrlExtraData};
 use style::values::computed::Display as StyloDisplay;
