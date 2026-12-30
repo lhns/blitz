@@ -869,18 +869,24 @@ impl ElementData {
             return false;
         };
 
-        if self.style_attribute.is_none() {
+        // Look under the read lock first: a property that is not there must not clone a
+        // block Stylo shares (copy-on-write) or restyle.
+        let Some(arc) = &self.style_attribute else {
             return false;
-        }
+        };
+        let index = {
+            let read = guard.read();
+            arc.read_with(&read).first_declaration_to_remove(&property_id)
+        };
+        let Some(index) = index else {
+            return false;
+        };
         let style = self.mutable_style_attribute(guard);
         let mut guard = guard.write();
-        let style = style.write_with(&mut guard);
-        if let Some(index) = style.first_declaration_to_remove(&property_id) {
-            style.remove_property(&property_id, index);
-            return true;
-        }
-
-        false
+        style
+            .write_with(&mut guard)
+            .remove_property(&property_id, index);
+        true
     }
 
     pub fn set_sub_document(&mut self, sub_document: Box<dyn Document>) {
